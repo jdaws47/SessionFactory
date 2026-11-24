@@ -5,7 +5,7 @@ import { Crane } from './crane';
 import { Smoke } from './smoke';
 import { STACKS, Stacks, stackSpot, Train, TRAIN, WAREHOUSE_X, WORLD_W } from './warehouse';
 import { squircleAt, squirclePath } from './shapes';
-import { C, crateColor, drawBelt, drawCrane, drawOperator, fillSquircle, junction, machineBack, machineFront, minutes, paintScenery, paintWarehouse, RADIUS, sectionKey, wrap } from './paint';
+import { awaitingReply, C, crateColor, drawBelt, drawCrane, drawOperator, fillSquircle, junction, machineBack, machineFront, minutes, paintScenery, paintWarehouse, RADIUS, sectionKey, wrap } from './paint';
 
 /**
  * A crate's lifecycle. 'floor': on the factory floor. 'toFreight': archived and on its way to the train (belts, freight
@@ -837,7 +837,7 @@ export class Scene {
       const mode = m.crate ? (m.crate.zone === 'alert' ? 'jammed' : 'working') : 'idle';
       this.smoke.source(`stack-${m.index}`, stack, mode === 'working', 'stack');
       // Blocked machines belch; one simply awaiting your reply sits quiet.
-      this.smoke.source(`belch-${m.index}`, stack, mode === 'jammed' && m.crate?.alertReason !== 'asked a question', 'belch');
+      this.smoke.source(`belch-${m.index}`, stack, mode === 'jammed' && !awaitingReply(m.crate), 'belch');
     }
 
     const q = this.highlight.trim().toLowerCase();
@@ -870,7 +870,7 @@ export class Scene {
    */
   private drawJamTag(ctx: CanvasRenderingContext2D): void {
     const waiting = [...this.crates.values()].filter((c) => !c.archived && c.zone === 'alert');
-    const asked = waiting.filter((c) => c.alertReason === 'asked a question').length;
+    const asked = waiting.filter((c) => awaitingReply(c)).length;
     const blocked = waiting.length - asked;
     const tags = [
       ...(blocked ? [{ label: `${blocked} jammed · blocked on you`, fill: C.alert, ink: '#fff' }] : []),

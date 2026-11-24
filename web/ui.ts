@@ -1,14 +1,17 @@
-import type {
-  ArchiveRequest,
-  CrateView,
-  FactoryState,
-  HopperReply,
-  HopperTicket,
-  ImportReply,
-  LabelArchiveRequest,
-  NewSessionRequest,
-  RenameRequest,
-  StartedReply,
+import {
+  type ArchiveRequest,
+  AWAITING_REPLY,
+  type CrateView,
+  type FlagRequest,
+  type UserFlag,
+  type FactoryState,
+  type HopperReply,
+  type HopperTicket,
+  type ImportReply,
+  type LabelArchiveRequest,
+  type NewSessionRequest,
+  type RenameRequest,
+  type StartedReply,
 } from '../src/shared/types';
 import { AlertNotifier } from './alerts';
 import { get, post } from './api';
@@ -43,6 +46,10 @@ export function resumeCommand(c: CrateView, cleanRoot: string): string {
 
 const svg = (d: string) =>
   `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
+/** A flag on its pole: the waiting-on-you switch, empty (off) or filled (on). */
+const FLAG_PATH = 'M5 21V4h12l-3 4.5 3 4.5H5';
+const ICON_FLAG = svg(FLAG_PATH);
+const ICON_FLAG_ON = svg(FLAG_PATH).replace('<path ', '<path fill="currentColor" ');
 /** Corners pointing out: go full screen. */
 const ICON_EXPAND = svg('M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5');
 /** Corners pointing in: leave full screen. */
@@ -423,10 +430,29 @@ export class Ui {
         </div>
       </div>
       <div class="cw-actions">
+        ${this.flagSwitch(c)}
         ${actions.map((a) => this.button(a)).join('')}
         <button class="icon svg" title="${this.fullScreen ? 'Exit full screen' : 'Full screen'}" aria-label="${this.fullScreen ? 'Exit full screen' : 'Full screen'}" ${toggleFull}>${this.fullScreen ? ICON_COLLAPSE : ICON_EXPAND}</button>
         <button class="icon" title="Close (the terminal keeps running)" ${this.act(() => this.select(null))}>✕</button>
       </div>`;
+  }
+
+  /**
+   * The waiting-on-you switch: a yellow flag, filled while the session waits on your reply (it asked you something, or
+   * you said so), empty while it doesn't. Clicking flips it when the factory guessed wrong; flipping it back to what
+   * the turn itself said drops your call. Shown only for a session resting on a finished turn; your next prompt
+   * clears your call.
+   */
+  private flagSwitch(c: CrateView): string {
+    const awaiting = c.zone === 'alert' && AWAITING_REPLY.includes(c.alertReason ?? '');
+    if (c.archived || !(awaiting || c.zone === 'dock')) return '';
+    const asked = c.asked ?? (!c.flag && awaiting);
+    const want: UserFlag = awaiting ? 'not waiting' : 'waiting';
+    const toggle = this.act(async () => {
+      await post(`/api/crates/${c.id}/flag`, { flag: (want === 'waiting') === asked ? null : want } satisfies FlagRequest);
+    });
+    const title = `${awaiting ? 'Waiting on you' : 'Not waiting on you'}${c.flag ? ' (your call)' : ''}: click if it ${awaiting ? "isn't" : 'is'}`;
+    return `<button class="icon svg flag ${awaiting ? 'on' : ''}" title="${esc(title)}" aria-label="${esc(title)}" aria-pressed="${awaiting}" ${toggle}>${awaiting ? ICON_FLAG_ON : ICON_FLAG}</button>`;
   }
 
   private jiraChip(c: CrateView, s: FactoryState): string {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyEvent, newCrate } from '../src/server/machine';
+import { applyEvent, applyFlag, newCrate } from '../src/server/machine';
 import type { Crate } from '../src/shared/types';
 import { CLEAN_ROOT, ev } from './helpers';
 
@@ -123,6 +123,36 @@ describe('zone state machine', () => {
     // Only the sentence just before it: an earlier question in that paragraph is not the ending.
     const earlier = run({ kind: 'prompt', prompt: 'go' }, { kind: 'stop', lastMessage: 'Why did it lap? The reroute waited for the turn-off, so I fixed it.\n\nReload to see it.' });
     expect(earlier.zone).toBe('dock');
+  });
+
+  describe('your own flag on a finished turn', () => {
+    const done = () => run({ kind: 'prompt', prompt: 'go' }, { kind: 'stop', lastMessage: 'Fixed it, tests pass.' });
+    const asked = () => run({ kind: 'prompt', prompt: 'go' }, { kind: 'stop', lastMessage: 'Which approach do you want?' });
+
+    it('"waiting on me" keeps it in its assembler (awaiting your reply); "not waiting" sends it to the dock', () => {
+      expect(applyFlag(done(), 'waiting', 5)).toMatchObject({ zone: 'alert', alertReason: 'flagged by you', flag: 'waiting' });
+      expect(applyFlag(asked(), 'not waiting', 5)).toMatchObject({ zone: 'dock', flag: 'not waiting' });
+    });
+
+    it('holds through more stops in the same turn (background work finishing), and your next prompt clears it', () => {
+      let c = applyFlag(asked(), 'not waiting', 5);
+      c = applyEvent(c, ev({ kind: 'stop', lastMessage: 'Still: which approach do you want?' }));
+      expect(c.zone).toBe('dock');
+      c = applyEvent(c, ev({ kind: 'prompt', prompt: 'the second one' }));
+      expect(c.flag).toBeUndefined();
+      c = applyEvent(c, ev({ kind: 'stop', lastMessage: 'Which file should it go in?' }));
+      expect(c).toMatchObject({ zone: 'alert', alertReason: 'asked a question' });
+    });
+
+    it('an idle reminder leaves a crate you flagged as waiting where it is', () => {
+      const c = applyEvent(applyFlag(done(), 'waiting', 5), ev({ kind: 'notify', notificationType: 'idle_prompt' }));
+      expect(c).toMatchObject({ zone: 'alert', alertReason: 'flagged by you' });
+    });
+
+    it('clearing your flag goes back to what the turn itself said', () => {
+      expect(applyFlag(applyFlag(asked(), 'not waiting', 5), null, 6)).toMatchObject({ zone: 'alert', alertReason: 'asked a question', flag: undefined });
+      expect(applyFlag(applyFlag(done(), 'waiting', 5), null, 6)).toMatchObject({ zone: 'dock', flag: undefined });
+    });
   });
 
   it('an idle reminder does not pull a fresh session out of intake', () => {

@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Crate, CrateView, JiraInfo } from '../shared/types';
+import type { Crate, CrateView, JiraInfo, UserFlag } from '../shared/types';
 import type { FactoryEvent } from './events';
 import type { PastSession } from './history';
 import { DEFAULT_JIRA_PROJECTS, isWithin, refreshLabel, repoOf } from './labels';
-import { applyEvent, isSyntheticPrompt, newCrate } from './machine';
+import { applyEvent, applyFlag, isSyntheticPrompt, newCrate } from './machine';
 
 export const READY_TO_SHIP_AFTER_MS = 3 * 24 * 3600 * 1000;
 /** A /clear ends one session id and starts the next in the same process within moments. */
@@ -196,6 +196,11 @@ export class Registry {
       refreshLabel(next, this.jiraProjects);
       return next;
     });
+  }
+
+  /** Your own call on the crate's finished turn (see machine.applyFlag); null clears it. */
+  setFlag(id: string, flag: UserFlag | null, now: number): void {
+    this.update(id, (c) => applyFlag(c, flag, now));
   }
 
   /** The session was renamed: the crate takes the new session name. */

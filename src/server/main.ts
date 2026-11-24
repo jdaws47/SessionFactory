@@ -8,6 +8,7 @@ import { scanHistory } from './history';
 import { EventIngestor } from './ingest';
 import { crateMatchesTicket, Jira, JIRA_KEY_RE } from './jira';
 import { DEFAULT_JIRA_PROJECTS, snippet } from './labels';
+import { flaggable } from './machine';
 import { Registry } from './registry';
 import { claudeCommand, newSlot, SLOT_RE, Terminals } from './terminals';
 
@@ -136,6 +137,14 @@ app.route('POST', '/api/crates/:id/rename', async (body, { id }) => {
   if (crate.zone !== 'dock' && crate.zone !== 'intake') throw new HttpError(409, 'Claude is busy in this session; rename it once it is waiting for you.');
   await terminals.sendLine(crate.slot!, `/rename ${name}`);
   registry.setTitle(id, name);
+});
+/** Your own call on a finished turn: waiting on you or not, pinned until your next prompt. */
+app.route('POST', '/api/crates/:id/flag', (body, { id }) => {
+  const crate = crateOr404(id);
+  const flag = body.flag === 'waiting' || body.flag === 'not waiting' ? body.flag : body.flag === null ? null : undefined;
+  if (flag === undefined) throw new HttpError(400, 'flag must be "waiting", "not waiting" or null.');
+  if (!flaggable(crate)) throw new HttpError(409, 'Only a session resting on a finished turn can be flagged.');
+  registry.setFlag(id, flag, Date.now());
 });
 app.route('POST', '/api/crates/:id/unlink-jira', (_b, { id }) => {
   crateOr404(id);
