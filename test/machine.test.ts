@@ -149,6 +149,13 @@ describe('zone state machine', () => {
       expect(c).toMatchObject({ zone: 'alert', alertReason: 'flagged by you' });
     });
 
+    it('keeps how the last message ended, paragraphs and all, for your calls on it', () => {
+      const long = `${'Background. '.repeat(100)}\n\nWhich approach do you want?`;
+      const c = run({ kind: 'prompt', prompt: 'go' }, { kind: 'stop', lastMessage: long });
+      expect(c.ending?.endsWith('\n\nWhich approach do you want?')).toBe(true);
+      expect(c.ending!.length).toBeLessThanOrEqual(800);
+    });
+
     it('clearing your flag goes back to what the turn itself said', () => {
       expect(applyFlag(applyFlag(asked(), 'not waiting', 5), null, 6)).toMatchObject({ zone: 'alert', alertReason: 'asked a question', flag: undefined });
       expect(applyFlag(applyFlag(done(), 'waiting', 5), null, 6)).toMatchObject({ zone: 'dock', flag: undefined });

@@ -1,13 +1,14 @@
 import path from 'node:path';
 import type { WebSocket } from 'ws';
 import type { Crate, FactoryState, HopperReply, HopperTicket, ImportReply, LabelArchiveReply, ResumeReply, ServerMessage, StartedReply } from '../shared/types';
-import { CLAUDE_PROJECTS_DIR, CLEAN_ROOT, DIST_DIR, EVENTS_DIR, HOST, PORT, REGISTRY_FILE, REPO_DIR, RUN_DIR } from './config';
+import { CLAUDE_PROJECTS_DIR, CLEAN_ROOT, DATA_DIR, DIST_DIR, EVENTS_DIR, HOST, PORT, REGISTRY_FILE, REPO_DIR, RUN_DIR } from './config';
 import { FactoryServer, HttpError } from './http';
 import { handoffBlocker } from './handoff';
 import { scanHistory } from './history';
 import { EventIngestor } from './ingest';
 import { crateMatchesTicket, Jira, JIRA_KEY_RE } from './jira';
 import { DEFAULT_JIRA_PROJECTS, snippet } from './labels';
+import { FlagLog } from './flaglog';
 import { flaggable } from './machine';
 import { Registry } from './registry';
 import { claudeCommand, newSlot, SLOT_RE, Terminals } from './terminals';
@@ -22,6 +23,7 @@ function isAlive(pid: number): boolean {
 }
 
 const registry = new Registry(REGISTRY_FILE, CLEAN_ROOT);
+const flagLog = new FlagLog(path.join(DATA_DIR, 'flag-calls.json'));
 const ingestor = new EventIngestor(EVENTS_DIR, registry);
 const terminalsAvailable = await Terminals.available();
 const terminals = new Terminals(path.join(RUN_DIR, 'tmux.sock'), path.join(REPO_DIR, 'tmux.conf'), CLEAN_ROOT);
@@ -144,7 +146,9 @@ app.route('POST', '/api/crates/:id/flag', (body, { id }) => {
   const flag = body.flag === 'waiting' || body.flag === 'not waiting' ? body.flag : body.flag === null ? null : undefined;
   if (flag === undefined) throw new HttpError(400, 'flag must be "waiting", "not waiting" or null.');
   if (!flaggable(crate)) throw new HttpError(409, 'Only a session resting on a finished turn can be flagged.');
-  registry.setFlag(id, flag, Date.now());
+  const now = Date.now();
+  flagLog.record(crate, flag, now);
+  registry.setFlag(id, flag, now);
 });
 app.route('POST', '/api/crates/:id/unlink-jira', (_b, { id }) => {
   crateOr404(id);

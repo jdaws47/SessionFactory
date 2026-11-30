@@ -38,6 +38,8 @@ export interface Crate {
   flag?: UserFlag;
   /** Whether the last turn's closing message asked you something (its own verdict, whatever your flag says). */
   asked?: boolean;
+  /** How that message ended (its last stretch, paragraphs kept), for your flag calls on it. */
+  ending?: string;
   lastTool?: string;
   /** Set while a finished turn is paused on background work; the crate stays in a machine. */
   waitingOn?: string;

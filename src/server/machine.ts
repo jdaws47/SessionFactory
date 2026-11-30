@@ -69,6 +69,11 @@ export function newCrate(ev: FactoryEvent, cleanRoot: string, id: string): Crate
   return crate;
 }
 
+/** The last `max` characters of a text (paragraphs kept), marked with … when cut. */
+function tail(text: string, max: number): string {
+  return text.length > max ? `…${text.slice(-(max - 1))}` : text;
+}
+
 /** Where a finished turn rests: as you flagged it, or else by whether its last message asked you something. */
 function settle(c: Crate, moveTo: (zone: Zone, alertReason?: string) => void): void {
   if (c.flag === 'waiting') moveTo('alert', 'flagged by you');
@@ -152,6 +157,7 @@ export function applyEvent(crate: Crate, ev: FactoryEvent, jiraProjects?: string
       if (ev.lastMessage) next.lastMessage = snippet(ev.lastMessage, 600);
       next.waitingOn = ev.waitingOn;
       next.asked = endsWithQuestion(ev.lastMessage);
+      if (ev.lastMessage) next.ending = tail(ev.lastMessage.trim(), 800);
       if (ev.waitingOn) moveTo('working');
       else settle(next, moveTo);
       break;
