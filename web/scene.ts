@@ -1,5 +1,5 @@
 import type { CrateView } from '../src/shared/types';
-import { ALL_TRACKS, BELT_SPEED, DOCK_CRANE, type Track, FREIGHT, fromHopper, fromLoop, liftOutOfDock, onwardFrom, HOPPER_DROP, JUNCTIONS, LOOP, NET, type SlotRef, travel, type Waypoint, YARD } from './belts';
+import { ALL_TRACKS, BELT_SPEED, DOCK_CRANE, FREIGHT, fromHopper, fromLoop, liftOutOfDock, onwardFrom, HOPPER_DROP, JUNCTIONS, LOOP, NET, type SlotRef, travel, type Waypoint, YARD } from './belts';
 import { AREAS, type Area, CRATE_H, CRATE_W, HOPPER, MACHINE_H, MACHINE_W, type Point, TRAIN_Y, W } from './layout';
 import { Crane } from './crane';
 import { CELL, cellNear, CELLS, CONFLICTS, REACH_X, REACH_Y, routeCells, SAFE } from './cells';
@@ -64,6 +64,7 @@ export class Scene {
   private staticKey = '';
   /** How far each belt section has travelled (key "belt:section"); sections only advance while carrying something. */
   private beltOffset = new Map<string, number>();
+  private running = new Set<string>([sectionKey(LOOP, 0)]);
   private lastCrates: CrateView[] = [];
   private cranes = { storage: new Crane(YARD.home), freight: new Crane(FREIGHT.home), dock: new Crane(DOCK_CRANE.home) };
   readonly train = new Train();
@@ -147,13 +148,6 @@ export class Scene {
       drawOrder: () => this.drawOrder(),
       pileOffset: (s: Sprite) => this.pileOffset(s),
       covered: (s: Sprite) => this.covered(s),
-      /** The belt cell a crate stands on (see cells.ts), if it is on a belt. */
-      cellOf: (id: string) => {
-        const s = this.sprites.get(id);
-        return s && this.occupiedCell(id, s);
-      },
-      /** How far a belt section has run in total. */
-      beltTravel: (track: Track, section: number) => this.beltOffset.get(sectionKey(track, section)) ?? 0,
     };
   }
   /** A recalled crate's train has left the warehouse while you watched; follow it once it crosses the page edge. */
@@ -528,12 +522,19 @@ export class Scene {
       if (!blocked.has(id)) s.waited = 0;
       else s.waited = (s.waited ?? 0) + dt;
     }
-    // Belt sections advance exactly as far as the crates they carry (see belts.ts SECTION).
-    const carried = new Map<string, number>();
+    // A belt (section) runs while it carries a crate that is moving; the main loop always runs. Crates only move at
+    // belt speed, and only where they hold the way (see claimCells), so the belt is what carries them.
+    this.running = new Set([sectionKey(LOOP, 0)]);
+    for (const [id, s] of this.sprites) {
+      if ((!s.path.length && !s.next) || blocked.has(id)) continue;
+      const target = s.path[0] ?? s.next?.path[0];
+      const belt = target?.track;
+      if (belt && !target?.crane) this.running.add(sectionKey(belt, belt.sectionOf(belt.project(s))));
+    }
+    for (const k of this.running) this.beltOffset.set(k, (this.beltOffset.get(k) ?? 0) + BELT_SPEED * dt);
 
     for (const [id, s] of this.sprites) {
       const was = { x: s.x, y: s.y };
-      const cellBefore = this.heldBy(id) || away(s) ? undefined : this.occupiedCell(id, s);
       let budget = Math.min(BELT_SPEED * dt, allowed.get(id) ?? Infinity);
       while (budget > 0 && (s.path.length || s.next)) {
         if (!s.path.length && s.next) {
@@ -563,23 +564,6 @@ export class Scene {
           budget = 0;
         }
       }
-      const moved = Math.hypot(s.x - was.x, s.y - was.y);
-      const cellAfter = moved > 0 && !this.heldBy(id) && !away(s) ? this.occupiedCell(id, s) : undefined;
-      // The belt it rode carries it, both where it started and where it ended up (it may have crossed onto another).
-      for (const cell of moved > 0 && cellAfter !== undefined ? new Set([cellBefore, cellAfter]) : []) {
-        if (cell === undefined) continue;
-        const { track, s: at } = CELLS[cell];
-        // The stretch of belt under the crate: sections whose middle lies under it (round a corner, too).
-        const here = track.at(at);
-        track.sections().forEach(([a, b], i) => {
-          if (b < at - CRATE_W || a > at + CRATE_W) return;
-          const mid = track.at((a + b) / 2);
-          const under = (a <= at && at <= b) || (Math.abs(mid.x - here.x) < CRATE_W / 2 && Math.abs(mid.y - here.y) < CRATE_H / 2);
-          if (!under) return;
-          const k = sectionKey(track, i);
-          carried.set(k, Math.max(carried.get(k) ?? 0, moved));
-        });
-      }
       const level = this.pileLevel(s);
       const lift = s.lift ?? level;
       s.lift = Math.abs(level - lift) <= dt * 8 ? level : lift + Math.sign(level - lift) * dt * 8;
@@ -597,7 +581,6 @@ export class Scene {
         this.train.idle = 0;
       }
     }
-    for (const [k, d] of carried) this.beltOffset.set(k, (this.beltOffset.get(k) ?? 0) + d);
     const crates = {
       get: (id: string) => this.sprites.get(id),
       move: (id: string, p: Point) => {

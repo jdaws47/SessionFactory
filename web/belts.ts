@@ -14,10 +14,8 @@ export interface Pose extends Point {
 export class Track {
   readonly len: number[] = [0];
   readonly total: number;
-  /** Distances where independent belt sections meet. Empty = one section. */
+  /** Distances where independent belt sections meet (accumulation joints). Empty = one section. */
   splits: number[] = [];
-  /** The section joints drawn as rollers (the dock's accumulation zones); the rest are too fine to draw. */
-  joints: number[] = [];
 
   constructor(
     readonly pts: Point[],
@@ -288,7 +286,7 @@ export const DOCK_CRANE = {
 function dockLine(): ZoneNet {
   const z = zone(bottomZoneTrack(DOCK_IN_X, DOCK_OUT_X, DOCK_Y), (t) => trackSlots(t, [0, 1, 2, 3, 4].map((i) => ({ x: DOCK_FRONT_X + i * DOCK_SPACING, y: DOCK_Y }))));
   const spots = z.slots.map((q) => (q.kind === 'track' ? q.s : 0)).sort((a, b) => a - b);
-  z.track.joints = spots.slice(1).map((v, i) => (v + spots[i]) / 2);
+  z.track.splits = spots.slice(1).map((v, i) => (v + spots[i]) / 2);
   const back = Math.max(...z.slots.map((q) => q.pos.x));
   const merge = { x: DOCK_OUT_X, y: DOCK_Y - R };
   const track = new Track(rounded([{ x: back + 60, y: EXIT_Y }, { x: DOCK_OUT_X, y: EXIT_Y }, merge], R));
@@ -362,17 +360,6 @@ export const ALL_TRACKS: Track[] = [
   ...Object.values(NET).map((z) => z.track),
   LOOP,
 ];
-
-/**
- * Belts are made of short sections, each running only while it carries a moving crate, so a crate is stuck to its
- * spot on the belt: when it stops, the belt under it stops. Sections are shorter than the closest two crates can
- * be (one above the other on a vertical belt), so a crate never shares a section with one standing still.
- */
-const SECTION = 20;
-for (const track of ALL_TRACKS) {
-  const n = Math.max(1, Math.round(track.total / SECTION));
-  track.splits = Array.from({ length: n - 1 }, (_, i) => (track.total * (i + 1)) / n);
-}
 
 /** Where zone belts split off and merge into the loop (drawn as splitter/merger blocks). */
 export const JUNCTIONS: Point[] = Object.values(NET).flatMap((z) => z.junctions);

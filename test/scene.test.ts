@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { LOOP, NET, type Track } from '../web/belts';
-import { CELLS } from '../web/cells';
+import { LOOP, NET } from '../web/belts';
 import { Scene, type Sprite } from '../web/scene';
 import { WAREHOUSE_X } from '../web/warehouse';
 import type { CrateView } from '../src/shared/types';
@@ -111,8 +110,7 @@ describe('crates never drive through each other', () => {
   /**
    * A floor of `count` sessions with a random change every `every` frames for 50s, then time to settle. With
    * `archive`, a tenth of the changes archive a crate or bring one back. Reports what never settled, overlaps
-   * between crates (other than piles), the biggest single-frame move, and slips: a crate standing still on a belt
-   * that moves under it, or a belt that moves a different distance from the crate riding it.
+   * between crates (other than piles), the biggest single-frame move, and crates not on their server spot once settled.
    */
   function overlapTest(seed: number, count = 12, every = 70, { archive = false, seconds = 90 } = {}) {
     let r = seed;
@@ -128,7 +126,6 @@ describe('crates never drive through each other', () => {
     let worstPair = '';
     let overlapFrames = 0;
     let worstJump = 0;
-    let slips = 0;
     const prev = new Map<string, { x: number; y: number }>();
     // Pairs stacked in a pile overlap by design until they have first moved apart: crates on the same spot, and a
     // crate landing on (or lifting off) a pile.
@@ -145,15 +142,9 @@ describe('crates never drive through each other', () => {
         );
         placed = serve(scene, crates, clock);
       }
-      const under = new Map<string, { belt: [Track, number]; ran: number }>();
-      for (const id of internals.sprites.keys()) {
-        const belt = onBelt(internals, id);
-        if (belt) under.set(id, { belt, ran: internals.beltTravel(...belt) });
-      }
       scene.update(1 / 60);
       const held = new Set([...Object.values(internals.cranes), internals.gantry].map((c) => c.holding));
       const list = [...internals.sprites.entries()].filter(([id, s]) => !held.has(id) && s.phase !== 'cargo' && s.phase !== 'yard');
-      const touching = new Set<string>();
       for (let i = 0; i < list.length; i++) {
         for (let j = i + 1; j < list.length; j++) {
           const [ia, a] = list[i];
@@ -162,7 +153,6 @@ describe('crates never drive through each other', () => {
           const ox = Math.max(0, 118 - Math.abs(a.x - b.x));
           const oy = Math.max(0, 56 - Math.abs(a.y - b.y));
           const o = (ox * oy) / (118 * 56);
-          if (o > 0) [ia, ib].forEach((id) => touching.add(id));
           const sameSpot = a.at.zone === b.at.zone && a.at.slot === b.at.slot && (settled(a) || settled(b));
           const stacked = Math.abs(a.x - b.x) < 1 && Math.abs(a.y - b.y) < 1;
           if (sameSpot || stacked || landing(a, b) || landing(b, a)) piled.add(key);
@@ -183,11 +173,6 @@ describe('crates never drive through each other', () => {
         const moved = before ? Math.hypot(sp.x - before.x, sp.y - before.y) : 0;
         if (before && sp.phase !== 'cargo' && sp.phase !== 'yard') worstJump = Math.max(worstJump, moved);
         prev.set(id, { x: sp.x, y: sp.y });
-        // Stuck to the belt: the belt under a crate moves exactly as far as the crate does.
-        const was = under.get(id);
-        if (!before || !was || held.has(id) || touching.has(id)) continue;
-        const ran = internals.beltTravel(...was.belt) - was.ran;
-        if (Math.abs(ran - moved) > 0.01) slips++;
       }
     }
     const stuck = [...internals.sprites.entries()].filter(([, s]) => s.path.length || s.next).map(([id]) => id);
@@ -201,13 +186,7 @@ describe('crates never drive through each other', () => {
         return sp.x !== spot.x || sp.y !== spot.y || sp.at.zone !== p.area || sp.at.slot !== p.slot;
       })
       .map((c) => c.id);
-    return { worst, worstPair, stuck, overlapFrames, worstJump, slips, misplaced };
-  }
-
-  /** The belt and section under a crate standing on a belt. */
-  function onBelt(internals: ReturnType<Scene['inspect']>, id: string): [Track, number] | undefined {
-    const cell = internals.cellOf(id);
-    return cell === undefined ? undefined : [CELLS[cell].track, CELLS[cell].track.sectionOf(CELLS[cell].s)];
+    return { worst, worstPair, stuck, overlapFrames, worstJump, misplaced };
   }
 
   for (const seed of [7, 42, 1234]) {
@@ -220,12 +199,11 @@ describe('crates never drive through each other', () => {
       expect(worstJump).toBeLessThan(6);
     }, 20_000);
 
-    it(`realistic floor (seed ${seed}): 8 sessions, a change every 4s, crates keep apart and ride their belts`, () => {
-      const { worstPair, stuck, overlapFrames, slips, misplaced } = overlapTest(seed, 8, 240);
+    it(`realistic floor (seed ${seed}): 8 sessions, a change every 4s, crates keep apart`, () => {
+      const { worstPair, stuck, overlapFrames, misplaced } = overlapTest(seed, 8, 240);
       expect(stuck).toEqual([]);
       expect(misplaced).toEqual([]);
       expect(overlapFrames, worstPair).toBe(0);
-      expect(slips).toBe(0);
     }, 20_000);
   }
 

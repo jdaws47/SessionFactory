@@ -57,8 +57,7 @@ web/
   scene.ts            Crate simulation (belts, piles, cranes, train, warehouse) and the scene's own draw passes
   paint.ts            Stateless painting: palette, drawing helpers, scenery, belts, machines, cranes, operator
   belts.ts            One-way belt network: clockwise loop; one belt per zone (loop → zone → loop); every slot is on a
-                      zone belt (dock/intake queues) or has its own in/out branch (assemblers, alert, storage). travel() routes.
-                      Belts are cut into short sections that only run while carrying a moving crate
+                      zone belt (dock/intake queues) or has its own in/out branch (assemblers, alert, storage). travel() routes
   cells.ts            Belt interlocking: belts as cells, which cells conflict (crates on them would touch) and which are
                       safe to stop on. scene.ts claims cells for every move
   shapes.ts           Squircle helpers; the canvas never draws true circles or ovals
@@ -71,8 +70,8 @@ Factory terminals: the server starts `tmux new-session -e SF_SLOT=<slot>` in cle
 
 State flow: Claude hook → `hooks/emit-event` → `data/events/*.json` → `EventIngestor` → `Registry.ingest` → `applyEvent` → websocket broadcast → `Scene.setCrates`.
 
-Motion (belt-locked physics): a crate rides its belt and never slides over a moving one; the belt section under it
-runs exactly as far as it moves. A crate only moves into belt cells it holds, and it takes every cell up to the next
+Motion (belt-locked physics): a crate moves only at belt speed, carried by its belt; a belt (section) runs while it
+carries a moving crate, and the main loop always runs. A crate only moves into belt cells it holds, and it takes every cell up to the next
 place it can stop without being in anyone's way, or none (railway-style interlocking, `cells.ts`). Cranes claim the
 belt cell they set a crate down on, and only start a job they can finish. Nothing eases through or gives way on a
 timer: when crates gridlock, fix the rule or the layout that let them.

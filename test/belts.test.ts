@@ -81,8 +81,8 @@ describe('belt network', () => {
 
   it("the dock belt's rollers sit between its spots, one per gap", () => {
     const spots = NET.dock.slots.map((q) => (q.kind === 'track' ? q.s : NaN)).sort((a, b) => a - b);
-    expect(NET.dock.track.joints).toHaveLength(spots.length - 1);
-    NET.dock.track.joints.forEach((j, i) => expect(j > spots[i] && j < spots[i + 1]).toBe(true));
+    expect(NET.dock.track.splits).toHaveLength(spots.length - 1);
+    NET.dock.track.splits.forEach((j, i) => expect(j > spots[i] && j < spots[i + 1]).toBe(true));
   });
 
   it('a crate leaving the dock from behind the front is craned onto the exit lane, which climbs into the out-leg', async () => {

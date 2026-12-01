@@ -120,6 +120,23 @@ export function sectionPoints(track: Track): Point[][] {
   return paths;
 }
 
+/** A belt plate and the dark seam after it, in px along the belt. */
+const PLATE = 30;
+const SEAM = 4;
+const periods = new WeakMap<Point[], number>();
+
+/** The plate length that fits a whole number of plates into a stretch of belt (close to PLATE). */
+function platePeriod(pts: Point[]): number {
+  let period = periods.get(pts);
+  if (period === undefined) {
+    let len = 0;
+    for (let k = 1; k < pts.length; k++) len += Math.hypot(pts[k].x - pts[k - 1].x, pts[k].y - pts[k - 1].y);
+    period = len / Math.max(1, Math.round(len / PLATE));
+    periods.set(pts, period);
+  }
+  return period;
+}
+
 export function strokePoints(ctx: CanvasRenderingContext2D, pts: Point[]): void {
   ctx.beginPath();
   pts.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
@@ -153,17 +170,16 @@ export function drawBelt(ctx: CanvasRenderingContext2D, track: Track, travelled:
   strokeTrack(ctx, track);
   ctx.strokeStyle = C.section;
   ctx.lineWidth = 20;
-  ctx.setLineDash([26, 4]);
-  // Each section's plates carry on the pattern from the start of the belt, so a belt whose sections have all run
-  // alike looks like one belt.
-  const starts = [0, ...track.splits];
   sectionPoints(track).forEach((pts, i) => {
-    ctx.lineDashOffset = starts[i] - travelled(i);
+    // A whole number of equal plates per stretch of belt, so no plate is cut short where a stretch ends.
+    const period = platePeriod(pts);
+    ctx.setLineDash([period - SEAM, SEAM]);
+    ctx.lineDashOffset = -travelled(i);
     strokePoints(ctx, pts);
   });
   ctx.setLineDash([]);
-  for (const joint of track.joints) {
-    const p = track.at(joint);
+  for (const split of track.splits) {
+    const p = track.at(split);
     ctx.save();
     ctx.translate(p.x, p.y);
     ctx.rotate(p.angle);
