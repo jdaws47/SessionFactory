@@ -554,7 +554,7 @@ export function plant(g: CanvasRenderingContext2D, x: number, y: number, rnd: ()
 }
 
 /** Title plates sit clear of the belts that enter each foundation. */
-export const TITLE_INSET: Partial<Record<Area | 'warehouse', number>> = { dock: 52, storage: 104 };
+export const TITLE_INSET: Partial<Record<Area | 'warehouse', number>> = { dock: 52 };
 
 export function foundation(g: CanvasRenderingContext2D, key: Area | 'warehouse', a: (typeof AREAS)[Area]): void {
   g.save();

@@ -79,18 +79,31 @@ describe('belt network', () => {
     expect(toWork.some((p) => p.track === LOOP)).toBe(true);
   });
 
-  it("the dock's splitters stand in the gaps between its spots, where its belt sections meet", async () => {
+  it("the dock's splitters stand in the gaps between its spots, and every spot sits centred on the same stretch of belt", async () => {
     const { JUNCTIONS } = await import('../web/belts');
+    const belt = NET.dock.track;
     const xs = NET.dock.slots.map((q) => q.pos.x).sort((a, b) => a - b);
-    const splitters = JUNCTIONS.filter((j) => j.kind === 'splitter' && j.main === NET.dock.track).map((j) => j.at.x).sort((a, b) => a - b);
-    // One in the gap ahead of every spot but the front (whose chute is where the entrance ends), clear of the crates
+    const splitters = JUNCTIONS.filter((j) => j.kind === 'splitter' && j.main === belt).map((j) => j.at.x).sort((a, b) => a - b);
+    // One in the gap ahead of every spot but the front (the entrance turns down there instead), clear of the crates
     // parked either side of it (118px wide; the block is 34px).
     expect(splitters).toHaveLength(xs.length - 1);
     for (let i = 1; i < xs.length; i++) {
       expect(splitters[i - 1] - 17).toBeGreaterThanOrEqual(xs[i - 1] + 59);
       expect(splitters[i - 1] + 17).toBeLessThanOrEqual(xs[i] - 59 + 2);
     }
-    expect(NET.dock.track.splits.map((s) => Math.round(NET.dock.track.at(s).x)).sort((a, b) => a - b)).toEqual(splitters.map(Math.round));
+    // Every spot sits centred on the same stretch of straight belt: half a spot to the splitter (or, at the front, the
+    // entrance's turn down) ahead of it, and to the splitter behind it. No joint sits on the front's bend.
+    const turn = belt.bends.find((b) => b.y === NET.dock.slots[0].pos.y && b.x < xs[0])!;
+    const ahead = [turn.x, ...splitters];
+    const half = (xs[1] - xs[0]) / 2;
+    xs.forEach((x, i) => expect(x - ahead[i]).toBeCloseTo(half, 0));
+    splitters.forEach((x, i) => expect(x - xs[i]).toBeCloseTo(half, 0));
+    expect(belt.splits).toHaveLength(splitters.length);
+  });
+
+  it('a belt is drawn under the belt it merges into, so its end never shows on top of it', async () => {
+    const { ALL_TRACKS, JUNCTIONS } = await import('../web/belts');
+    for (const j of JUNCTIONS.filter((k) => k.kind === 'merger')) expect(ALL_TRACKS.indexOf(j.branch)).toBeLessThan(ALL_TRACKS.indexOf(j.main));
   });
 
   it('belts only ever meet at a splitter or a merger: none runs into or across another anywhere else', async () => {
@@ -125,17 +138,19 @@ describe('belt network', () => {
     expect(meetings).toEqual([]);
   });
 
-  it('a crate leaves the dock down its own spot\'s chute onto the return lane, never along the dead-ended entrance', () => {
+  it('a crate leaves the dock down its own spot\'s way out onto the return lane: the front one by the entrance turning down', () => {
     const { chutes, track: lane } = NET.dock.exit!;
-    for (const slot of [0, 2, 3]) {
+    const last = NET.dock.slots.length - 1;
+    for (const slot of [0, 1, last]) {
       const pts = travel({ zone: 'dock', slot }, { zone: 'working', slot: 0 });
       expect(pts.some((p) => p.track === chutes[slot].track)).toBe(true);
       expect(pts.some((p) => p.track === lane)).toBe(true);
-      expect(pts.some((p) => p.track === NET.dock.track)).toBe(false);
+      // Only the front spot carries on along the entrance; the others drop straight down their chutes.
+      expect(pts.some((p) => p.track === NET.dock.track)).toBe(slot === 0);
     }
-    const front = NET.dock.slots[0];
-    if (front.kind !== 'track') throw new Error('dock spots are on the belt');
-    expect(front.s).toBeCloseTo(NET.dock.track.total);
+    // The front spot sits on straight belt, its crate clear of the entrance's turn down in front of it.
+    const turn = NET.dock.track.bends.find((b) => b.y === NET.dock.slots[0].pos.y && b.x < NET.dock.slots[0].pos.x)!;
+    expect(NET.dock.slots[0].pos.x - 59 - (turn.x + 22)).toBeGreaterThanOrEqual(0);
   });
 
   it('a crate turning down its chute stays clear of the crate on the spot ahead, and the front spot clear of the return lane\'s climb', async () => {
@@ -205,19 +220,19 @@ describe('platforms', () => {
 
   it('line up the edges that face the main loop', async () => {
     const { AREAS } = await import('../web/layout');
-    const top = [AREAS.intake, AREAS.working].map((a) => Math.round(a.y + a.h));
-    const bottom = [AREAS.freight, AREAS.dock, AREAS.storage].map((a) => Math.round(a.y));
+    const top = [AREAS.intake, AREAS.working, AREAS.storage].map((a) => Math.round(a.y + a.h));
+    const bottom = [AREAS.freight, AREAS.dock].map((a) => Math.round(a.y));
     expect(new Set(top).size).toBe(1);
     expect(new Set(bottom).size).toBe(1);
   });
 
-  it('run loading dock, storage, freight from left to right with equal gaps', async () => {
+  it('run intake, assembly hall, storage along the top and loading dock, freight along the bottom, left to right', async () => {
     const { AREAS } = await import('../web/layout');
-    const { dock, storage, freight } = AREAS;
-    expect(dock.x < storage.x && storage.x < freight.x).toBe(true);
-    const a = storage.x - (dock.x + dock.w);
-    const b = freight.x - (storage.x + storage.w);
-    expect(Math.abs(a - b)).toBeLessThanOrEqual(2);
+    const { intake, working, storage, dock, freight } = AREAS;
+    expect(intake.x < working.x && working.x < storage.x).toBe(true);
+    expect(dock.x < freight.x).toBe(true);
+    // Everything sits on the floor, below the canvas's top edge.
+    for (const a of Object.values(AREAS)) expect(a.y).toBeGreaterThanOrEqual(8);
   });
 
   it('do not overlap each other', async () => {
@@ -292,7 +307,9 @@ describe('storage yard layout', () => {
     }
     // Arriving crates stop upstream, over one column; leaving ones are set down downstream, over the other, a crate
     // apart, so one waiting to come in never stands where one going out is set down.
-    expect([YARD.pickup.x, YARD.drop.x]).toEqual([YARD.columns[YARD.columns.length - 1], YARD.columns[0]]);
-    expect(YARD.pickup.x - YARD.drop.x).toBeGreaterThanOrEqual(CRATE_W);
+    const belt = NET.storage.track;
+    expect(belt.project(YARD.pickup)).toBeLessThan(belt.project(YARD.drop));
+    expect([YARD.pickup.x, YARD.drop.x].sort((a, b) => a - b)).toEqual([...YARD.columns].sort((a, b) => a - b));
+    expect(Math.abs(YARD.pickup.x - YARD.drop.x)).toBeGreaterThanOrEqual(CRATE_W);
   });
 });

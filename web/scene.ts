@@ -284,11 +284,10 @@ export class Scene {
     const here = dockBelt.project(s);
     const onDockBelt = Math.hypot(dockBelt.at(here).x - s.x, dockBelt.at(here).y - s.y) < 2;
     // On the dock's entrance and given another dock spot: it rides up to it. One sent further back goes down a chute
-    // (its own spot's, or the next one ahead of it) and comes round to the back of the queue: the belt only runs forward.
+    // (its own spot's, or the next splitter ahead of it) and comes round to the back of the queue: belts only run forward.
     if (to.zone === 'dock' && onDockBelt && s.currentTo.zone === 'dock') {
       const spot = NET.dock.slots[to.slot];
       const at = NET.dock.slots.findIndex((q) => Math.hypot(q.pos.x - s.x, q.pos.y - s.y) < 1);
-      const ahead = NET.dock.slots.reduce((best, q, i) => (q.kind === 'track' && q.s >= here && (best < 0 || q.s < (NET.dock.slots[best] as { s: number }).s) ? i : best), -1);
       if (spot.kind === 'track') {
         s.path =
           at === to.slot
@@ -297,7 +296,7 @@ export class Scene {
               ? [...dockBelt.between(here, spot.s).map((p) => ({ x: p.x, y: p.y, track: dockBelt })), spot.pos]
               : at >= 0
                 ? travel({ zone: 'dock', slot: at }, to)
-                : leaveDockFrom(here, ahead, to);
+                : leaveDockFrom(here, to);
         s.next = undefined;
         s.currentTo = to;
         s.at = to;
@@ -414,7 +413,8 @@ export class Scene {
           // Touching as cells see it (the same reach as their conflicts), so no gap between "in the way" and "touching".
           const touching = Math.abs(other.x - me.x) < REACH_X && Math.abs(other.y - me.y) < REACH_Y;
           // ...only moving away from it, never further into it.
-          const away = Math.hypot(CELLS[cell].x - other.x, CELLS[cell].y - other.y) >= Math.hypot(me.x - other.x, me.y - other.y) - 0.5;
+          // (A cell stands for anywhere within half a cell of its centre, so its centre may lie a little behind.)
+          const away = Math.hypot(CELLS[cell].x - other.x, CELLS[cell].y - other.y) >= Math.hypot(me.x - other.x, me.y - other.y) - CELL / 2;
           if (touching && away && !who.startsWith('crane:') && this.standing.get(o) === c) continue;
         }
         return false;

@@ -82,14 +82,14 @@ describe('leaving the dock', () => {
 describe('arriving at the dock', () => {
   it('crates resting between a crate and its spot, that belong behind it, step aside round the loop', () => {
     const scene = new Scene();
-    // The far assembler's crate is told first; the one in storage, right by the dock's turn-off, gets there first.
-    let crates = [crate('far', 'working', 1), crate('near', 'storage', 2)];
+    // The crate in storage is told first, but has to wait for the yard's crane; the one in the assembler nearest the
+    // hall's exit (the third: two others take the first two) is told next and gets to the dock first.
+    let crates = [crate('w1', 'working', 1), crate('w2', 'working', 2), crate('near', 'working', 3), crate('far', 'storage', 4)];
     serve(scene, crates, 1000);
     step(scene, 3);
-    crates = [{ ...crates[0], zone: 'dock', zoneSince: 10 }, crates[1]];
-    serve(scene, crates, 2000);
-    crates = [crates[0], { ...crates[1], zone: 'dock', zoneSince: 11 }];
-    serve(scene, crates, 2001);
+    const tell = (id: string, since: number) => (crates = crates.map((c) => (c.id === id ? { ...c, zone: 'dock' as const, zoneSince: since } : c)));
+    serve(scene, tell('far', 10), 2000);
+    serve(scene, tell('near', 11), 2001);
     let steppedAside = false;
     step(scene, 120, () => {
       steppedAside ||= NET.dock.exit!.chutes.some((c) => route(sprite(scene, 'near')).some((p) => p.track === c.track));
@@ -126,6 +126,11 @@ describe('crates never drive through each other', () => {
     const piled = new Set<string>();
     const settled = (s: Sprite) => !s.path.length && !s.next;
     const landing = (a: Sprite, b: Sprite) => settled(b) && a.currentTo.zone === b.at.zone && a.currentTo.slot === b.at.slot;
+    // Piles the floor starts with are piles too.
+    {
+      const start = [...internals.sprites];
+      for (let i = 0; i < start.length; i++) for (let j = i + 1; j < start.length; j++) if (Math.abs(start[i][1].x - start[j][1].x) < 1 && Math.abs(start[i][1].y - start[j][1].y) < 1) piled.add(`${start[i][0]}/${start[j][0]}`);
+    }
     for (let f = 0; f < 60 * seconds; f++) {
       if (f < 60 * 50 && f % every === 0) {
         const pick = ids[Math.floor(rnd() * ids.length)];

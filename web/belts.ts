@@ -260,23 +260,27 @@ function trackSlots(track: Track, positions: Point[]): TrackSlot[] {
 
 const TOP_BUS = 220;
 const TOP_ROWS = [148, 292];
-export const MACHINE_COLUMNS = [450, 675, 900, 1125, 1350];
+/** Three columns of two assemblers: six is plenty, and it leaves the hall's right side for storage. */
+export const MACHINE_COLUMNS = [450, 675, 900];
 
 export const HOPPER_DROP: Point = { x: 145, y: 220 };
-/** The front spot stands a crate's width clear of the return lane climbing past it to the loop. */
-export const DOCK_FRONT_X = 229;
+/** Far enough from the return lane's climb that the entrance's turn down in front of the front spot joins the lane on a straight. */
+export const DOCK_FRONT_X = 325;
 export const DOCK_Y = 585;
 /** The return lane runs under the queue at this height, just clear of the crates above it. */
 export const RETURN_Y = 665;
-export const DOCK_IN_X = 881;
+/** Just past the back spot's crate, with room for the entrance to bend down from the loop. */
+export const DOCK_IN_X = 1130;
 export const DOCK_OUT_X = 111;
 /**
- * Spot to spot: a leaving crate drives forward until it is over the splitter ahead of its spot (in the gap, where you
- * can see it) and turns down there, still clear of the crate parked on the spot in front.
+ * Spot to spot. Each crate sits centred between the splitters either side of it; a leaving crate drives forward until
+ * it is over the splitter ahead (half a spot on) and turns down there, still clear of the crate parked in front: a
+ * crate's width with the interlocking's margin (116px), plus half a belt cell (a crate stands anywhere within 4px of
+ * its cell's centre).
  */
-const DOCK_SPACING = 190;
-/** How far ahead of its spot a spot's splitter (and chute) sits: just clear of a crate parked on the spot ahead. */
-const CHUTE_AHEAD = DOCK_SPACING - 116;
+const DOCK_SPACING = 240;
+/** How far ahead of its spot a spot's splitter (and chute) sits: halfway to the next spot. */
+const CHUTE_AHEAD = DOCK_SPACING / 2;
 
 /**
  * The loading dock is conveyors only. The entrance runs down from the loop and along the queue, ending at the front
@@ -286,41 +290,42 @@ const CHUTE_AHEAD = DOCK_SPACING - 116;
  */
 function dockLine(): ZoneNet {
   const spotsAt = [0, 1, 2, 3].map((i) => ({ x: DOCK_FRONT_X + i * DOCK_SPACING, y: DOCK_Y }));
-  const entrance = belt(
-    [
-      { x: DOCK_IN_X + R, y: LANE_BOTTOM },
-      { x: DOCK_IN_X, y: LANE_BOTTOM },
-      { x: DOCK_IN_X, y: DOCK_Y },
-      { x: DOCK_FRONT_X, y: DOCK_Y },
-    ],
-  );
+  const front = spotsAt[0];
+  // The entrance carries on past the front spot and turns down half a spot in front of it, the same distance as
+  // every other spot's splitter, then joins the return lane: that turn is the front spot's way out.
+  const turn = front.x - CHUTE_AHEAD;
+  const entrance = belt([
+    { x: DOCK_IN_X + R, y: LANE_BOTTOM },
+    { x: DOCK_IN_X, y: LANE_BOTTOM },
+    { x: DOCK_IN_X, y: DOCK_Y },
+    { x: turn, y: DOCK_Y },
+    { x: turn, y: RETURN_Y },
+    { x: turn - R, y: RETURN_Y },
+  ]);
   const slots = trackSlots(entrance, spotsAt);
-  // Each spot's belt section ends at the splitter in front of it (the splitters stand where the joints would be).
+  // Each spot's belt section ends at the splitter in front of it (the splitters stand where the joints would be); the
+  // front spot's runs on round the entrance's turn down, with no joint on the bend.
   entrance.splits = spotsAt
     .slice(1)
     .map((p) => entrance.project({ x: p.x - CHUTE_AHEAD, y: DOCK_Y }))
     .sort((a, b) => a - b);
-  // The front spot has no crate ahead to clear, so its chute turns down right away, leaving the return lane a straight
-  // run to its climb; every other spot's chute turns down at the splitter in the gap ahead of it.
-  const lead = (i: number) => (i === 0 ? R : CHUTE_AHEAD);
   const backAt = spotsAt.length - 1;
   const back = spotsAt[backAt];
   // The back spot's chute is where the return lane starts: one belt from the back spot, down, along under the queue
   // and up to the loop.
-  const lane = belt(
-    [
-      back,
-      { x: back.x - lead(backAt), y: DOCK_Y },
-      { x: back.x - lead(backAt), y: RETURN_Y },
-      { x: DOCK_OUT_X, y: RETURN_Y },
-      { x: DOCK_OUT_X, y: LANE_BOTTOM },
-      { x: DOCK_OUT_X - R, y: LANE_BOTTOM },
-    ],
-  );
-  // The other chutes start at their spots, turn down at their splitters and turn again onto the return lane.
+  const lane = belt([
+    back,
+    { x: back.x - CHUTE_AHEAD, y: DOCK_Y },
+    { x: back.x - CHUTE_AHEAD, y: RETURN_Y },
+    { x: DOCK_OUT_X, y: RETURN_Y },
+    { x: DOCK_OUT_X, y: LANE_BOTTOM },
+    { x: DOCK_OUT_X - R, y: LANE_BOTTOM },
+  ]);
+  // The spots in between have their own chutes: from the spot, down at the splitter ahead of it, onto the return lane.
   const chutes = spotsAt.map((p, i) => {
+    if (i === 0) return { track: entrance, mergeS: lane.project(entrance.pts[entrance.pts.length - 1]) };
     if (i === backAt) return { track: lane, mergeS: 0 };
-    const down = p.x - lead(i);
+    const down = p.x - CHUTE_AHEAD;
     const merge = { x: down - R, y: RETURN_Y };
     return { track: belt([p, { x: down, y: DOCK_Y }, { x: down, y: RETURN_Y }, merge]), mergeS: lane.project(merge) };
   });
@@ -351,22 +356,23 @@ export const FREIGHT = {
 
 /** Storage yard: belt along the top, crane field below. */
 export const YARD = {
-  busY: 582,
-  /** The yard belt's legs sit symmetrically about the yard centre (1093). */
-  inX: 1193,
-  outX: 993,
+  /** Above the loop, in the top-right of the hall: its belt runs 75px above the loop's top lane, the yard above it. */
+  busY: 330,
+  /** The yard belt's legs sit symmetrically about the yard centre (1275); its belt runs left to right. */
+  inX: 1150,
+  outX: 1400,
   /**
    * Two transfer points over the yard's columns: arriving crates stop at the pickup (upstream) to be lifted in;
    * leaving crates are set down at the drop (downstream), so one coming in never stands where one going out lands.
    */
-  pickup: { x: 1156, y: 582 },
-  drop: { x: 1030, y: 582 },
-  columns: [1030, 1156],
-  rows: [662, 740, 818],
+  pickup: { x: 1212, y: 330 },
+  drop: { x: 1338, y: 330 },
+  columns: [1212, 1338],
+  rows: [254, 180, 106],
   /** Rails stand outside the belt's legs, with clear space between them and any crate in the yard. */
-  rails: { left: 958, right: 1228, top: 562, bottom: 854 },
-  /** Where the crane parks between jobs: between the belt and the first row, under the transfer point. */
-  home: { x: 1093, y: 622 },
+  rails: { left: 1115, right: 1435, top: 70, bottom: 346 },
+  /** Where the crane parks between jobs: between the belt and the first row, over the transfer points. */
+  home: { x: 1275, y: 292 },
 };
 
 function freightStation(track: Track): CraneSlot[] {
@@ -382,19 +388,21 @@ function craneYard(track: Track): CraneSlot[] {
 
 export const NET: Record<Area, ZoneNet> = {
   intake: hopperLine(),
-  working: zone(topZoneTrack(310, 1485, TOP_BUS), (t) => TOP_ROWS.flatMap((y) => MACHINE_COLUMNS.map((x) => stubSlot(t, TOP_BUS, { x, y })))),
+  working: zone(topZoneTrack(310, 1040, TOP_BUS), (t) => TOP_ROWS.flatMap((y) => MACHINE_COLUMNS.map((x) => stubSlot(t, TOP_BUS, { x, y })))),
   freight: zone(bottomZoneTrack(FREIGHT.inX, FREIGHT.outX, FREIGHT.busY), freightStation),
   dock: dockLine(),
-  storage: zone(bottomZoneTrack(YARD.inX, YARD.outX, YARD.busY), craneYard),
+  storage: zone(topZoneTrack(YARD.inX, YARD.outX, YARD.busY), craneYard),
 };
 
 export const HOPPER_S = 0;
 
-/** Draw order: slot branches under zone belts, zone belts under the main loop. */
+/** Draw order: slot branches under zone belts, zone belts under the main loop; a belt is drawn under the belt it merges into. */
 export const ALL_TRACKS: Track[] = [
   ...Object.values(NET).flatMap((z) => z.slots.flatMap((s) => (s.kind === 'stub' ? [s.in, s.out] : []))),
-  ...Object.values(NET).flatMap((z) => (z.exit ? [...z.exit.chutes.map((c) => c.track).filter((t) => t !== z.exit!.track), z.exit.track] : [])),
+  ...Object.values(NET).flatMap((z) => (z.exit ? z.exit.chutes.map((c) => c.track).filter((t) => t !== z.exit!.track && t !== z.track) : [])),
   ...Object.values(NET).map((z) => z.track),
+  // The dock's return lane after its entrance, which ends on it.
+  ...Object.values(NET).flatMap((z) => (z.exit ? [z.exit.track] : [])),
   LOOP,
 ];
 
@@ -470,18 +478,33 @@ function downChute(slot: number): Waypoint[] {
   const { track: lane, chutes } = NET.dock.exit!;
   const chute = chutes[slot];
   if (chute.track === lane) return on(lane, lane.pts);
-  return [...on(chute.track, chute.track.pts), ...on(lane, lane.between(chute.mergeS, lane.total))];
+  // The front spot's way out is the entrance carrying on from it.
+  const from = chute.track === NET.dock.track ? (NET.dock.slots[slot] as TrackSlot).s : 0;
+  return [...on(chute.track, chute.track.between(from, chute.track.total)), ...on(lane, lane.between(chute.mergeS, lane.total))];
 }
 
 /**
- * Route for a crate riding up the dock's entrance (at distance `s` along it) that leaves the dock: on up to `spot`, a
- * spot ahead of it, then down that spot's chute and round to `to`.
+ * Route for a crate riding up the dock's entrance (at distance `s` along it) that leaves the dock: on up to the next
+ * splitter ahead of it (or the end of the entrance), down that chute, along the return lane and round to `to`.
  */
-export function leaveDockFrom(s: number, spot: number, to: SlotRef): Waypoint[] {
+export function leaveDockFrom(s: number, to: SlotRef): Waypoint[] {
   const z = NET.dock;
-  const at = z.slots[spot];
-  const ride = at.kind === 'track' && at.s > s ? on(z.track, z.track.between(s, at.s)) : [];
-  return [...ride, ...downChute(spot), ...on(LOOP, LOOP.between(z.exitLoopS, NET[to.zone].entryLoopS)), ...arrive(to.zone, to.slot)];
+  const { track: lane, chutes } = z.exit!;
+  // Where each chute leaves the entrance: where its turn down begins, a corner's radius before the corner itself
+  // (the front chute's is the entrance's end).
+  const turns = chutes.map((c) => {
+    // The entrance itself carries on into the front spot's way out.
+    if (c.track === z.track) return { chute: c, from: z.track.total, at: z.track.total };
+    const from = Math.max(0, Math.hypot(c.track.bends[0].x - c.track.pts[0].x, c.track.bends[0].y - c.track.pts[0].y) - R);
+    return { chute: c, from, at: Math.min(z.track.project(c.track.at(from)), z.track.total) };
+  });
+  const next = turns.filter((t) => t.at >= s - 1).sort((a, b) => a.at - b.at)[0];
+  const chuteFrom = next.from;
+  const rest =
+    next.chute.track === lane
+      ? on(lane, lane.between(chuteFrom, lane.total))
+      : [...(next.chute.track === z.track ? [] : on(next.chute.track, next.chute.track.between(chuteFrom, next.chute.track.total))), ...on(lane, lane.between(next.chute.mergeS, lane.total))];
+  return [...on(z.track, z.track.between(s, next.at)), ...rest, ...on(LOOP, LOOP.between(z.exitLoopS, NET[to.zone].entryLoopS)), ...arrive(to.zone, to.slot)];
 }
 
 export interface SlotRef {
