@@ -79,41 +79,53 @@ describe('belt network', () => {
     expect(toWork.some((p) => p.track === LOOP)).toBe(true);
   });
 
-  it("the dock belt's rollers sit between its spots, one per gap", () => {
-    const spots = NET.dock.slots.map((q) => (q.kind === 'track' ? q.s : NaN)).sort((a, b) => a - b);
-    expect(NET.dock.track.splits).toHaveLength(spots.length - 1);
-    NET.dock.track.splits.forEach((j, i) => expect(j > spots[i] && j < spots[i + 1]).toBe(true));
+  it("the dock's splitters stand in the gaps between its spots, where its belt sections meet", () => {
+    const xs = NET.dock.slots.map((q) => q.pos.x).sort((a, b) => a - b);
+    const splitters = NET.dock.junctions.filter((j) => j.y === NET.dock.slots[0].pos.y).map((j) => j.x).sort((a, b) => a - b);
+    // One in front of every spot; those between two spots sit in the gap between the parked crates (118px wide).
+    // (The front spot's sits right under it: nothing parks ahead of it.)
+    expect(splitters).toHaveLength(xs.length);
+    for (let i = 1; i < xs.length; i++) {
+      expect(splitters[i] - 17).toBeGreaterThanOrEqual(xs[i - 1] + 59);
+      expect(splitters[i] + 17).toBeLessThanOrEqual(xs[i] - 59 + 2);
+    }
+    expect(NET.dock.track.splits.map((s) => Math.round(NET.dock.track.at(s).x)).sort((a, b) => a - b)).toEqual(splitters.slice(1).map(Math.round));
   });
 
-  it('a crate leaving the dock from behind the front is craned onto the exit lane, which climbs into the out-leg', async () => {
-    const { EXIT_Y } = await import('../web/belts');
-    const pts = travel({ zone: 'dock', slot: 2 }, { zone: 'working', slot: 0 });
-    expect(pts[1]).toEqual({ x: NET.dock.slots[2].pos.x, y: EXIT_Y, crane: 'dock' });
-    expect(pts.some((p) => p.track === NET.dock.exit!.track)).toBe(true);
-    // Never along the queue itself: it rejoins the dock belt only on the out-leg, past every spot.
+  it('a crate leaves the dock down its own spot\'s chute onto the return lane, never along the dead-ended entrance', () => {
+    const { chutes, track: lane } = NET.dock.exit!;
+    for (const slot of [0, 2, 3]) {
+      const pts = travel({ zone: 'dock', slot }, { zone: 'working', slot: 0 });
+      expect(pts.some((p) => p.track === chutes[slot].track)).toBe(true);
+      expect(pts.some((p) => p.track === lane)).toBe(true);
+      expect(pts.some((p) => p.track === NET.dock.track)).toBe(false);
+    }
     const front = NET.dock.slots[0];
     if (front.kind !== 'track') throw new Error('dock spots are on the belt');
-    expect(pts.filter((p) => p.track === NET.dock.track).every((p) => NET.dock.track.project(p) > front.s)).toBe(true);
+    expect(front.s).toBeCloseTo(NET.dock.track.total);
   });
 
-  it('the front crate rides straight out', () => {
-    const pts = travel({ zone: 'dock', slot: 0 }, { zone: 'working', slot: 0 });
-    expect(pts.some((p) => p.crane)).toBe(false);
-  });
-
-  it('the front spot stands a crate clear of the exit lane climbing past it, and the dock crane reaches every spot', async () => {
-    const { CRATE_W } = await import('../web/layout');
-    const { DOCK_CRANE, DOCK_OUT_X } = await import('../web/belts');
-    expect(Math.min(...NET.dock.slots.map((q) => q.pos.x)) - DOCK_OUT_X).toBeGreaterThanOrEqual(CRATE_W - 4);
-    const half = (CRATE_W * 1.08) / 2;
-    for (const q of NET.dock.slots) {
-      expect(q.pos.x - half).toBeGreaterThan(DOCK_CRANE.rails.left + 4);
-      expect(q.pos.x + half).toBeLessThan(DOCK_CRANE.rails.right - 4);
+  it('a crate turning down its chute stays clear of the crate on the spot ahead, and the front spot clear of the return lane\'s climb', async () => {
+    const { REACH_X } = await import('../web/cells');
+    const { DOCK_OUT_X } = await import('../web/belts');
+    const xs = NET.dock.slots.map((q) => q.pos.x).sort((a, b) => a - b);
+    const DOCK_SPACING_MAX = xs[1] - xs[0];
+    for (const [i, chute] of NET.dock.exit!.chutes.entries()) {
+      const spot = NET.dock.slots[i].pos.x;
+      const ahead = xs.filter((x) => x < spot).pop();
+      // The leftmost the crate gets on its way down is the chute's straight leg (the back spot's is the return lane's
+      // start, so only its first drop counts).
+      const leg = Math.min(...chute.track.pts.filter((p) => p.y < 640 && p.x > spot - DOCK_SPACING_MAX).map((p) => p.x));
+      if (ahead !== undefined) expect(leg - ahead).toBeGreaterThanOrEqual(REACH_X);
     }
+    expect(xs[0] - DOCK_OUT_X).toBeGreaterThanOrEqual(REACH_X);
+    // The front chute joins the return lane on its straight run, more than a belt's width before it bends up to the loop.
+    const front = NET.dock.exit!.chutes[0].track;
+    expect(front.pts[front.pts.length - 1].x - (DOCK_OUT_X + 22)).toBeGreaterThanOrEqual(30);
   });
 
-  it('the loading dock has at least five spots', () => {
-    expect(NET.dock.slots.length).toBeGreaterThanOrEqual(5);
+  it('the loading dock has at least four spots', () => {
+    expect(NET.dock.slots.length).toBeGreaterThanOrEqual(4);
   });
 
   it('crates going opposite ways on the main loop never overlap', async () => {

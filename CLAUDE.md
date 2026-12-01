@@ -76,7 +76,7 @@ place it can stop without being in anyone's way, or none (railway-style interloc
 belt cell they set a crate down on, and only start a job they can finish. Nothing eases through or gives way on a
 timer: when crates gridlock, fix the rule or the layout that let them.
 
-Placement vs motion: the server decides where every crate goes (`placement.ts`, sent as `CrateView.placement`); the page only animates crates there and never picks a spot or an order. The loading dock too: its belt only moves crates up, the front crate rides out, the dock crane lifts any other leaving crate onto the exit lane, and it lifts a crate that arrives out of turn over the ones in its way.
+Placement vs motion: the server decides where every crate goes (`placement.ts`, sent as `CrateView.placement`); the page only animates crates there and never picks a spot or an order. The loading dock too, with conveyors only: crates queue on a dead-ended entrance belt and only ever move up it; in the gap ahead of every spot a splitter sends a chute down to a return lane back to the loop, so any crate leaves down its own spot's chute. Crates resting in the way of one that arrived out of turn step aside: down their chutes, round the loop, and back in behind it.
 
 Zones: `intake` (started, no prompt yet) → `working` (prompt / tool use) → `alert` (permission prompt, question, elicitation) → `dock` (turn finished) → `storage` (session ended or process gone). Archived crates leave the floor for the Warehouse. On the floor, `alert` has no area of its own: the crate stays in its assembler, which is drawn jammed (`placement.areaOf`).
 

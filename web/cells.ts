@@ -68,11 +68,20 @@ function branchesOff(a: Track, b: Track): boolean {
   return Math.abs(q.x - p.x) + Math.abs(q.y - p.y) < 1;
 }
 
+/** Whether track `a` ends on track `b` (it merges into it there). */
+function mergesInto(a: Track, b: Track): boolean {
+  const p = a.pts[a.pts.length - 1];
+  const q = b.at(b.project(p));
+  return Math.abs(q.x - p.x) + Math.abs(q.y - p.y) < 1;
+}
+
 /**
  * A crate can stop on a safe cell without risking a standoff. Touching its own belt is fine (crates behind just
  * queue), and so is touching a belt at a splitter between the two: whatever it holds up there is heading off the
- * same way it came, behind it. Touching a merger or an unrelated belt running too close is not: the crate it holds
- * up may be the one it is waiting for.
+ * same way it came, behind it. On the belt a merger feeds, touching the feeder near the merge is fine too: it only
+ * holds up a crate waiting to merge, which it never waits on. The feeder's own cells there are not safe (a crate
+ * waiting to merge must wait clear of the belt), and neither is touching an unrelated belt running too close: the
+ * crate it holds up may be the one it is waiting for.
  */
 export const SAFE: boolean[] = CONFLICTS.map((list, i) => {
   const a = CELLS[i].track;
@@ -85,7 +94,7 @@ export const SAFE: boolean[] = CONFLICTS.map((list, i) => {
   };
   return list.every((j) => {
     const b = CELLS[j].track;
-    return b === a || (branchesOff(a, b) && near(CELLS[i], a) && past(CELLS[j], a)) || (branchesOff(b, a) && near(CELLS[j], b) && past(CELLS[i], b));
+    return b === a || (branchesOff(a, b) && near(CELLS[i], a) && past(CELLS[j], a)) || (branchesOff(b, a) && near(CELLS[j], b) && past(CELLS[i], b)) || mergesInto(b, a);
   });
 });
 

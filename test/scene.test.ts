@@ -36,17 +36,15 @@ describe('leaving the dock', () => {
     expect(usesDockBelt(sprite(scene, 'X'))).toBe(false);
   });
 
-  it('the front crate rides out; one further back is lifted onto the exit lane, and the rest only ever move up', () => {
+  it('a leaving crate goes down its own spot\'s chute, front or further back, and the rest only ever move up', () => {
     const scene = new Scene();
     let crates = [crate('A', 'dock', 100), crate('B', 'dock', 200), crate('C', 'dock', 300), crate('D', 'dock', 400)];
     serve(scene, crates, 1000);
-    const lifted = new Set<string>();
+    const chutes = NET.dock.exit!.chutes;
     const watch = (seconds: number, staying: string[]) => {
       const before = new Map(staying.map((id) => [id, sprite(scene, id).x]));
       for (let t = 0; t < seconds; t += 1 / 60) {
         scene.update(1 / 60);
-        const held = scene.inspect().cranes.dock.holding;
-        if (held) lifted.add(held);
         // The queue runs right to left: moving up is moving left, never back.
         for (const id of staying) {
           expect(sprite(scene, id).x).toBeLessThanOrEqual(before.get(id)! + 0.001);
@@ -56,36 +54,33 @@ describe('leaving the dock', () => {
     };
     crates = crates.map((c) => (c.id === 'B' ? { ...c, zone: 'working', zoneSince: 500 } : c));
     serve(scene, crates, 1100);
+    expect(route(sprite(scene, 'B')).some((p) => p.track === chutes[1].track)).toBe(true);
     watch(40, ['A', 'C', 'D']);
-    expect([...lifted]).toEqual(['B']);
     expect(sprite(scene, 'B').at.zone).toBe('working');
     expect(['A', 'C', 'D'].map((id) => sprite(scene, id).x)).toEqual([spotX(0), spotX(1), spotX(2)]);
 
     crates = crates.map((c) => (c.id === 'A' ? { ...c, zone: 'working', zoneSince: 600 } : c));
     serve(scene, crates, 1200);
+    expect(route(sprite(scene, 'A')).some((p) => p.track === chutes[0].track)).toBe(true);
     watch(40, ['C', 'D']);
-    expect([...lifted]).toEqual(['B']);
     expect(['C', 'D'].map((id) => sprite(scene, id).x)).toEqual([spotX(0), spotX(1)]);
   });
 
-  it('a crate waiting for the dock crane that is sent back to the dock stays on the belt', () => {
+  it('a crate sent further back in the queue goes down its chute and comes round to the back', () => {
     const scene = new Scene();
     let crates = [crate('A', 'dock', 100), crate('B', 'dock', 200), crate('C', 'dock', 300)];
     serve(scene, crates, 1000);
-    crates = crates.map((c) => (c.id === 'C' ? { ...c, zone: 'working', zoneSince: 400 } : c));
+    // A /clear puts A at the back of the queue.
+    crates = crates.map((c) => (c.id === 'A' ? { ...c, zone: 'intake', zoneSince: 500 } : c));
     serve(scene, crates, 1100);
-    step(scene, 0.1);
-    expect(sprite(scene, 'C').path[0]?.crane).toBe('dock');
-    crates = crates.map((c) => (c.id === 'C' ? { ...c, zone: 'dock', zoneSince: 500 } : c));
-    serve(scene, crates, 1200);
-    step(scene, 20);
-    expect(scene.inspect().cranes.dock.holding).toBeNull();
-    expect(sprite(scene, 'C').x).toBe(spotX(2));
+    expect(route(sprite(scene, 'A')).some((p) => p.track === NET.dock.exit!.chutes[0].track)).toBe(true);
+    step(scene, 60, () => ['A', 'B', 'C'].every((id) => !sprite(scene, id).path.length && !sprite(scene, id).next));
+    expect(['B', 'C', 'A'].map((id) => sprite(scene, id).x)).toEqual([spotX(0), spotX(1), spotX(2)]);
   });
 });
 
 describe('arriving at the dock', () => {
-  it('a crate that gets there after one the server has behind it is lifted over it into its spot', () => {
+  it('crates resting between a crate and its spot, that belong behind it, step aside round the loop', () => {
     const scene = new Scene();
     // The far assembler's crate is told first; the one in storage, right by the dock's turn-off, gets there first.
     let crates = [crate('far', 'working', 1), crate('near', 'storage', 2)];
@@ -95,13 +90,12 @@ describe('arriving at the dock', () => {
     serve(scene, crates, 2000);
     crates = [crates[0], { ...crates[1], zone: 'dock', zoneSince: 11 }];
     serve(scene, crates, 2001);
-    const lifted = new Set<string>();
+    let steppedAside = false;
     step(scene, 120, () => {
-      const held = scene.inspect().cranes.dock.holding;
-      if (held) lifted.add(held);
+      steppedAside ||= NET.dock.exit!.chutes.some((c) => route(sprite(scene, 'near')).some((p) => p.track === c.track));
       return ['far', 'near'].every((id) => !sprite(scene, id).path.length && !sprite(scene, id).next);
     });
-    expect([...lifted]).toEqual(['far']);
+    expect(steppedAside).toBe(true);
     expect([sprite(scene, 'far').x, sprite(scene, 'near').x]).toEqual([spotX(0), spotX(1)]);
   });
 });
@@ -191,8 +185,8 @@ describe('crates never drive through each other', () => {
 
   for (const seed of [7, 42, 1234]) {
     it(`chaotic floor (seed ${seed}): a change every second never gridlocks, crates keep apart, nothing ever jumps`, () => {
-      // Cranes are slow: give the last lifts time to finish.
-      const { stuck, worstJump, overlapFrames, worstPair, misplaced } = overlapTest(seed, 12, 70, { seconds: 105 });
+      // Crates stepping aside for one that arrived out of turn go round the loop (about 15s a lap): time to settle.
+      const { stuck, worstJump, overlapFrames, worstPair, misplaced } = overlapTest(seed, 12, 70, { seconds: 130 });
       expect(stuck).toEqual([]);
       expect(misplaced).toEqual([]);
       expect(overlapFrames, worstPair).toBe(0);
@@ -394,16 +388,22 @@ describe('piles', () => {
     const scene = new Scene();
     const cap = NET.storage.slots.length;
     const full = Array.from({ length: cap }, (_, i) => crate(`s${i}`, 'storage', i));
+    const others = Array.from({ length: cap - 1 }, (_, i) => crate(`o${i}`, 'working', 20 + i));
     const first = crate('first', 'dock', 1);
     const last = crate('last', 'dock', 1);
-    serve(scene, [...full, first, last], 1000);
+    serve(scene, [...full, ...others, first, last], 1000);
     const { sprites } = internals(scene);
-    const resting = () => [...sprites.values()].every((s) => s.settled !== undefined);
-    // "first" is placed on the pile first, even though its session's timestamp is the newer one.
-    serve(scene, [...full, { ...first, zone: 'storage', zoneSince: 60 }, last], 2000);
+    const resting = () => [...sprites.values()].every((s) => !s.path.length && !s.next);
+    const stored = (c: CrateView, since: number) => ({ ...c, zone: 'storage' as const, zoneSince: since });
+    // "first" is placed on spot 0's pile first, even though its session's timestamp is the newer one; the others fill
+    // the remaining spots' second layer, so "last" lands on spot 0 again.
+    serve(scene, [...full, ...others, stored(first, 60), last], 2000);
     step(scene, 120, resting);
-    serve(scene, [...full, { ...first, zone: 'storage', zoneSince: 60 }, { ...last, zone: 'storage', zoneSince: 10 }], 3000);
+    serve(scene, [...full, ...others.map((o) => stored(o, 30)), stored(first, 60), last], 3000);
+    step(scene, 300, resting);
+    serve(scene, [...full, ...others.map((o) => stored(o, 30)), stored(first, 60), stored(last, 10)], 4000);
     step(scene, 120, resting);
+    expect(sprites.get('last')!.at.slot).toBe(sprites.get('first')!.at.slot);
     expect(sprites.get('last')!.pileRank).toBe(0);
     const inFront = () => {
       const order = internals(scene).drawOrder().map(([id]) => id);
