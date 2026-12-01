@@ -57,7 +57,9 @@ web/
   scene.ts            Crate simulation (belts, piles, cranes, train, warehouse) and the scene's own draw passes
   paint.ts            Stateless painting: palette, drawing helpers, scenery, belts, machines, cranes, operator
   belts.ts            One-way belt network: clockwise loop; one belt per zone (loop → zone → loop); every slot is on a
-                      zone belt (dock/intake queues) or has its own in/out branch (assemblers, alert, storage). travel() routes
+                      zone belt (dock/intake queues) or has its own in/out branch (assemblers, alert, storage). travel() routes.
+                      Belts are one-way and never cross: they only meet at JUNCTIONS, found from the network (a belt
+                      starting partway along another is a splitter, one ending partway along another is a merger)
   cells.ts            Belt interlocking: belts as cells, which cells conflict (crates on them would touch) and which are
                       safe to stop on. scene.ts claims cells for every move
   shapes.ts           Squircle helpers; the canvas never draws true circles or ovals

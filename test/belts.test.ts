@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ALL_TRACKS, fromHopper, LANE_BOTTOM, LANE_TOP, LOOP, NET, travel, YARD } from '../web/belts';
+import { ALL_TRACKS, fromHopper, LANE_BOTTOM, LANE_TOP, LOOP, NET, type Track, travel, YARD } from '../web/belts';
 import type { Area, Point } from '../web/layout';
 
 const zones = Object.keys(NET) as Area[];
@@ -79,17 +79,50 @@ describe('belt network', () => {
     expect(toWork.some((p) => p.track === LOOP)).toBe(true);
   });
 
-  it("the dock's splitters stand in the gaps between its spots, where its belt sections meet", () => {
+  it("the dock's splitters stand in the gaps between its spots, where its belt sections meet", async () => {
+    const { JUNCTIONS } = await import('../web/belts');
     const xs = NET.dock.slots.map((q) => q.pos.x).sort((a, b) => a - b);
-    const splitters = NET.dock.junctions.filter((j) => j.y === NET.dock.slots[0].pos.y).map((j) => j.x).sort((a, b) => a - b);
-    // One in front of every spot; those between two spots sit in the gap between the parked crates (118px wide).
-    // (The front spot's sits right under it: nothing parks ahead of it.)
-    expect(splitters).toHaveLength(xs.length);
+    const splitters = JUNCTIONS.filter((j) => j.kind === 'splitter' && j.main === NET.dock.track).map((j) => j.at.x).sort((a, b) => a - b);
+    // One in the gap ahead of every spot but the front (whose chute is where the entrance ends), clear of the crates
+    // parked either side of it (118px wide; the block is 34px).
+    expect(splitters).toHaveLength(xs.length - 1);
     for (let i = 1; i < xs.length; i++) {
-      expect(splitters[i] - 17).toBeGreaterThanOrEqual(xs[i - 1] + 59);
-      expect(splitters[i] + 17).toBeLessThanOrEqual(xs[i] - 59 + 2);
+      expect(splitters[i - 1] - 17).toBeGreaterThanOrEqual(xs[i - 1] + 59);
+      expect(splitters[i - 1] + 17).toBeLessThanOrEqual(xs[i] - 59 + 2);
     }
-    expect(NET.dock.track.splits.map((s) => Math.round(NET.dock.track.at(s).x)).sort((a, b) => a - b)).toEqual(splitters.slice(1).map(Math.round));
+    expect(NET.dock.track.splits.map((s) => Math.round(NET.dock.track.at(s).x)).sort((a, b) => a - b)).toEqual(splitters.map(Math.round));
+  });
+
+  it('belts only ever meet at a splitter or a merger: none runs into or across another anywhere else', async () => {
+    const { ALL_TRACKS, JUNCTIONS } = await import('../web/belts');
+    const BELT = 30;
+    // Two belts joined end to start (a spot between them, or one carrying straight on into the other) also touch.
+    const joined = (a: Track, b: Track) => {
+      const close = (p: { x: number; y: number }, q: { x: number; y: number }) => Math.hypot(p.x - q.x, p.y - q.y) < 1;
+      return close(a.pts[a.pts.length - 1], b.pts[0]) || close(b.pts[b.pts.length - 1], a.pts[0]);
+    };
+    const meetings: string[] = [];
+    for (const a of ALL_TRACKS) {
+      for (const b of ALL_TRACKS) {
+        if (a === b || joined(a, b)) continue;
+        // The junctions either of them branches at: close to one of those, they are turning off, joining, or sharing it.
+        const at = JUNCTIONS.filter((j) => j.branch === a || j.branch === b).map((j) => j.at);
+        for (let s = 0; s <= a.total; s += 4) {
+          const p = a.at(s);
+          const q = b.at(b.project(p));
+          if (Math.hypot(p.x - q.x, p.y - q.y) >= BELT) continue;
+          // Both running along the belt one of them joins (an exit merging just before the next entry splits off).
+          const mains = JUNCTIONS.filter((j) => j.branch === a || j.branch === b).map((j) => j.main);
+          if (mains.some((m) => {
+            const r = m.at(m.project(p));
+            return Math.hypot(r.x - p.x, r.y - p.y) < 2;
+          })) continue;
+          // Belts this close must be meeting at one of their junctions (within a corner's reach of it).
+          if (!at.some((j) => Math.hypot(j.x - p.x, j.y - p.y) < BELT + 22)) meetings.push(`${Math.round(p.x)},${Math.round(p.y)}`);
+        }
+      }
+    }
+    expect(meetings).toEqual([]);
   });
 
   it('a crate leaves the dock down its own spot\'s chute onto the return lane, never along the dead-ended entrance', () => {

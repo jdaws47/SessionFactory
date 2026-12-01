@@ -822,7 +822,7 @@ export class Scene {
     ctx.save();
     ctx.translate(-this.camX, 0);
     for (const track of ALL_TRACKS) drawBelt(ctx, track, (i) => this.beltOffset.get(sectionKey(track, i)) ?? 0);
-    for (const j of JUNCTIONS) junction(ctx, j);
+    for (const j of JUNCTIONS) junction(ctx, j.at, j.kind);
     this.drawHopper(ctx, opts.terminals);
     this.drawTrain(ctx, t);
     drawOperator(ctx, t);

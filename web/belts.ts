@@ -20,6 +20,8 @@ export class Track {
   constructor(
     readonly pts: Point[],
     readonly closed = false,
+    /** The corners it was laid out with (before rounding): where a branch's leg meets the belt it splits off or joins. */
+    readonly bends: Point[] = [],
   ) {
     const all = closed ? [...pts, pts[0]] : pts;
     for (let i = 1; i < all.length; i++) this.len.push(this.len[i - 1] + Math.hypot(all[i].x - all[i - 1].x, all[i].y - all[i - 1].y));
@@ -116,6 +118,11 @@ export function rounded(points: Point[], r: number, closed = false): Point[] {
   return out;
 }
 
+/** An open belt along an orthogonal polyline, its corners rounded. */
+function belt(points: Point[]): Track {
+  return new Track(rounded(points, R), false, points.slice(1, -1));
+}
+
 export interface StubSlot {
   kind: 'stub';
   pos: Point;
@@ -154,8 +161,6 @@ export interface ZoneNet {
   slots: Slot[];
   entryLoopS: number;
   exitLoopS: number;
-  /** Where the zone belt branches off the loop and where it rejoins it. */
-  junctions: Point[];
 }
 
 /** Loop ends sit far enough in that a crate rounding the bend stays on screen (half a crate is 59px). */
@@ -216,21 +221,20 @@ function stubSlot(track: Track, busY: number, pos: Point): StubSlot {
   return {
     kind: 'stub',
     pos,
-    in: new Track(rounded([diverge, { x: inX, y: busY }, { x: inX, y: pos.y }, pos], R)),
-    out: new Track(rounded([pos, { x: outX, y: pos.y }, { x: outX, y: busY }, merge], R)),
+    in: belt([diverge, { x: inX, y: busY }, { x: inX, y: pos.y }, pos]),
+    out: belt([pos, { x: outX, y: pos.y }, { x: outX, y: busY }, merge]),
     divergeS: track.project(diverge),
     mergeS: track.project(merge),
   };
 }
 
 function zone(points: Point[], makeSlots: (t: Track) => Slot[]): ZoneNet {
-  const track = new Track(rounded(points, R));
+  const track = belt(points);
   return {
     track,
     slots: makeSlots(track),
     entryLoopS: LOOP.project(track.pts[0]),
     exitLoopS: LOOP.project(track.pts[track.pts.length - 1]),
-    junctions: [points[1], points[points.length - 2]],
   };
 }
 
@@ -240,14 +244,13 @@ function zone(points: Point[], makeSlots: (t: Track) => Slot[]): ZoneNet {
  */
 function hopperLine(): ZoneNet {
   const corner = { x: HOPPER_DROP.x, y: LANE_TOP };
-  const track = new Track(rounded([HOPPER_DROP, corner, { x: HOPPER_DROP.x + R, y: LANE_TOP }], R));
+  const track = belt([HOPPER_DROP, corner, { x: HOPPER_DROP.x + R, y: LANE_TOP }]);
   const exitLoopS = LOOP.project(track.pts[track.pts.length - 1]);
   return {
     track,
     slots: trackSlots(track, [{ x: HOPPER_DROP.x, y: 324 }]),
     entryLoopS: exitLoopS,
     exitLoopS,
-    junctions: [corner],
   };
 }
 
@@ -283,16 +286,13 @@ const CHUTE_AHEAD = DOCK_SPACING - 116;
  */
 function dockLine(): ZoneNet {
   const spotsAt = [0, 1, 2, 3].map((i) => ({ x: DOCK_FRONT_X + i * DOCK_SPACING, y: DOCK_Y }));
-  const entrance = new Track(
-    rounded(
-      [
-        { x: DOCK_IN_X + R, y: LANE_BOTTOM },
-        { x: DOCK_IN_X, y: LANE_BOTTOM },
-        { x: DOCK_IN_X, y: DOCK_Y },
-        { x: DOCK_FRONT_X, y: DOCK_Y },
-      ],
-      R,
-    ),
+  const entrance = belt(
+    [
+      { x: DOCK_IN_X + R, y: LANE_BOTTOM },
+      { x: DOCK_IN_X, y: LANE_BOTTOM },
+      { x: DOCK_IN_X, y: DOCK_Y },
+      { x: DOCK_FRONT_X, y: DOCK_Y },
+    ],
   );
   const slots = trackSlots(entrance, spotsAt);
   // Each spot's belt section ends at the splitter in front of it (the splitters stand where the joints would be).
@@ -307,25 +307,22 @@ function dockLine(): ZoneNet {
   const back = spotsAt[backAt];
   // The back spot's chute is where the return lane starts: one belt from the back spot, down, along under the queue
   // and up to the loop.
-  const lane = new Track(
-    rounded(
-      [
-        back,
-        { x: back.x - lead(backAt), y: DOCK_Y },
-        { x: back.x - lead(backAt), y: RETURN_Y },
-        { x: DOCK_OUT_X, y: RETURN_Y },
-        { x: DOCK_OUT_X, y: LANE_BOTTOM },
-        { x: DOCK_OUT_X - R, y: LANE_BOTTOM },
-      ],
-      R,
-    ),
+  const lane = belt(
+    [
+      back,
+      { x: back.x - lead(backAt), y: DOCK_Y },
+      { x: back.x - lead(backAt), y: RETURN_Y },
+      { x: DOCK_OUT_X, y: RETURN_Y },
+      { x: DOCK_OUT_X, y: LANE_BOTTOM },
+      { x: DOCK_OUT_X - R, y: LANE_BOTTOM },
+    ],
   );
   // The other chutes start at their spots, turn down at their splitters and turn again onto the return lane.
   const chutes = spotsAt.map((p, i) => {
     if (i === backAt) return { track: lane, mergeS: 0 };
     const down = p.x - lead(i);
     const merge = { x: down - R, y: RETURN_Y };
-    return { track: new Track(rounded([p, { x: down, y: DOCK_Y }, { x: down, y: RETURN_Y }, merge], R)), mergeS: lane.project(merge) };
+    return { track: belt([p, { x: down, y: DOCK_Y }, { x: down, y: RETURN_Y }, merge]), mergeS: lane.project(merge) };
   });
   return {
     track: entrance,
@@ -333,8 +330,6 @@ function dockLine(): ZoneNet {
     slots,
     entryLoopS: LOOP.project(entrance.pts[0]),
     exitLoopS: LOOP.project(lane.pts[lane.pts.length - 1]),
-    // The entrance's splitter off the loop, a splitter ahead of every spot, and the return lane's merger into the loop.
-    junctions: [{ x: DOCK_IN_X, y: LANE_BOTTOM }, ...spotsAt.map((p, i) => ({ x: p.x - lead(i), y: DOCK_Y })), { x: DOCK_OUT_X, y: LANE_BOTTOM }],
   };
 }
 
@@ -403,8 +398,43 @@ export const ALL_TRACKS: Track[] = [
   LOOP,
 ];
 
-/** Where zone belts split off and merge into the loop (drawn as splitter/merger blocks). */
-export const JUNCTIONS: Point[] = Object.values(NET).flatMap((z) => z.junctions);
+/**
+ * Where belts meet. A belt is one-way and never crosses another: it can only start partway along another belt (a
+ * splitter, where crates turn off onto it) or end partway along one (a merger, where they join it). Found from the
+ * network itself, so every such point is one.
+ */
+export interface Junction {
+  kind: 'splitter' | 'merger';
+  /** The belt that runs on through the junction. */
+  main: Track;
+  /** The belt that starts (splitter) or ends (merger) there. */
+  branch: Track;
+  /** Where the branch's leg meets the main belt (the corner of its turn), where the block is drawn. */
+  at: Point;
+}
+
+/** Whether a point lies on a track partway along it (not at either end). */
+function partwayAlong(p: Point, t: Track): boolean {
+  const s = t.project(p);
+  const q = t.at(s);
+  return Math.hypot(q.x - p.x, q.y - p.y) < 1 && (t.closed || (s > 1 && s < t.total - 1));
+}
+
+function findJunctions(tracks: Track[]): Junction[] {
+  const out: Junction[] = [];
+  for (const branch of tracks) {
+    for (const main of tracks) {
+      if (main === branch) continue;
+      const pts = branch.pts;
+      // The block stands at the branch's first corner (where its leg leaves the main belt) or its last (where it joins).
+      if (partwayAlong(pts[0], main)) out.push({ kind: 'splitter', main, branch, at: branch.bends[0] ?? pts[0] });
+      if (partwayAlong(pts[pts.length - 1], main)) out.push({ kind: 'merger', main, branch, at: branch.bends[branch.bends.length - 1] ?? pts[pts.length - 1] });
+    }
+  }
+  return out;
+}
+
+export const JUNCTIONS: Junction[] = findJunctions(ALL_TRACKS);
 
 /** A point on a crate's route, tagged with the belt carrying it there (none for slots and the hopper drop). */
 export interface Waypoint extends Point {

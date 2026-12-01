@@ -1,4 +1,4 @@
-import { ALL_TRACKS, type Track, type Waypoint } from './belts';
+import { ALL_TRACKS, JUNCTIONS, type Track, type Waypoint } from './belts';
 import { CRATE_H, CRATE_W, type Point } from './layout';
 
 /**
@@ -61,18 +61,14 @@ export const CONFLICTS: number[][] = CELLS.map(() => []);
   }
 }
 
-/** Whether track `a` branches off track `b` (its first point lies on b). */
+/** Whether track `a` splits off track `b` (a splitter: it starts partway along b). */
 function branchesOff(a: Track, b: Track): boolean {
-  const p = a.pts[0];
-  const q = b.at(b.project(p));
-  return Math.abs(q.x - p.x) + Math.abs(q.y - p.y) < 1;
+  return JUNCTIONS.some((j) => j.kind === 'splitter' && j.branch === a && j.main === b);
 }
 
-/** Whether track `a` ends on track `b` (it merges into it there). */
+/** Whether track `a` merges into track `b` (a merger: it ends partway along b). */
 function mergesInto(a: Track, b: Track): boolean {
-  const p = a.pts[a.pts.length - 1];
-  const q = b.at(b.project(p));
-  return Math.abs(q.x - p.x) + Math.abs(q.y - p.y) < 1;
+  return JUNCTIONS.some((j) => j.kind === 'merger' && j.branch === a && j.main === b);
 }
 
 /**

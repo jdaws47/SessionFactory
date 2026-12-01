@@ -191,16 +191,17 @@ export function drawBelt(ctx: CanvasRenderingContext2D, track: Track, travelled:
   ctx.restore();
 }
 
-/** Splitter/merger block where a zone belt meets the main loop. */
-export function junction(ctx: CanvasRenderingContext2D, p: Point): void {
+/** The block where belts meet: a splitter (orange band) or a merger (amber band, two-tone inset). */
+export function junction(ctx: CanvasRenderingContext2D, p: Point, kind: 'splitter' | 'merger'): void {
   ctx.save();
   ctx.shadowColor = 'rgba(0,0,0,0.45)';
   ctx.shadowBlur = 6;
   ctx.shadowOffsetY = 2;
   fillSquircle(ctx, p.x - 17, p.y - 17, 34, 34, RADIUS.medium, '#3a3e45');
   ctx.restore();
-  fillSquircle(ctx, p.x - 17, p.y - 17, 34, 6, RADIUS.small, C.orange);
+  fillSquircle(ctx, p.x - 17, p.y - 17, 34, 6, RADIUS.small, kind === 'splitter' ? C.orange : C.amber);
   fillSquircle(ctx, p.x - 9, p.y - 6, 18, 14, RADIUS.small, '#1d1f23');
+  if (kind === 'merger') fillSquircle(ctx, p.x - 9, p.y + 1, 18, 7, RADIUS.small, '#2c3036');
 }
 
 export function drawOperator(ctx: CanvasRenderingContext2D, t: number): void {
