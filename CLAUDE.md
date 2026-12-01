@@ -78,6 +78,8 @@ npm test
 npx vitest run test/machine.test.ts
 ```
 
+CI: `.github/workflows/test.yml` runs `npm ci`, the typecheck and the tests on every pull request (Node 22, actions pinned by commit).
+
 ## Conventions
 
 - JSDoc `/** */` for function docs; no comments that restate code.
