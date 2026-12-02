@@ -295,7 +295,13 @@ registry.onChange(() => {
 ingestor.start();
 await terminals.refresh();
 // No hook fires when a session dies without ending (crash, terminal closed), so this one check stays a poll.
-const liveness = setInterval(() => void checkLiveness(), 60_000);
+// A sweep still running (a slow tmux) skips the next tick rather than stacking up behind it.
+let checking = false;
+const liveness = setInterval(() => {
+  if (checking) return;
+  checking = true;
+  void checkLiveness().finally(() => (checking = false));
+}, 60_000);
 const jiraPoll = setInterval(() => void pollJira(), 5 * 60_000);
 setTimeout(() => void pollJira(), 5000);
 

@@ -42,6 +42,25 @@ describe('your flag calls', () => {
     expect(calls).toEqual([{ at: 1000, crateId: 'c1', label: 'TF-1', factory: 'not waiting', you: 'waiting', ending: 'Fixed it.\n\nShould I open the PR too?' }]);
   });
 
+  it('a call that agrees with the factory is not kept, whoever sends it', () => {
+    const log = new FlagLog(FILE);
+    log.record(crate(), 'not waiting', 1000);
+    log.record(crate({ zone: 'alert', alertReason: 'asked a question', asked: true }), 'waiting', 2000);
+    expect(log.all()).toEqual([]);
+    expect(fs.existsSync(FILE)).toBe(false);
+  });
+
+  it('a file that no longer reads is set aside, not wiped by the next call', () => {
+    fs.writeFileSync(FILE, '[{"at": 1000, oops');
+    const log = new FlagLog(FILE);
+    expect(log.all()).toEqual([]);
+    log.record(crate(), 'waiting', 2000);
+    const aside = fs.readdirSync(TMP).filter((f) => f.startsWith('flag-calls.json.bad-'));
+    expect(aside).toHaveLength(1);
+    expect(fs.readFileSync(path.join(TMP, aside[0]), 'utf8')).toBe('[{"at": 1000, oops');
+    expect(new FlagLog(FILE).all()).toHaveLength(1);
+  });
+
   it('a call changed back within a minute, before your next prompt, was an accident: its record goes', () => {
     const log = new FlagLog(FILE);
     log.record(crate(), 'waiting', 1000);

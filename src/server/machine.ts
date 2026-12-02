@@ -1,4 +1,4 @@
-import { AWAITING_REPLY, type Crate, type UserFlag, type Zone } from '../shared/types';
+import { AWAITING_REPLY, type Crate, turnAsked, type UserFlag, type Zone } from '../shared/types';
 import type { FactoryEvent } from './events';
 import { refreshLabel, repoOf, snippet } from './labels';
 
@@ -92,9 +92,7 @@ export function flaggable(c: Crate): boolean {
  * (it goes to the dock), whatever its last message looked like. null clears your call.
  */
 export function applyFlag(crate: Crate, flag: UserFlag | null, at: number): Crate {
-  // (Crates from before the verdict was kept: an unflagged crate asking you shows it by its alert.)
-  const asked = crate.asked ?? (!crate.flag && crate.zone === 'alert' && crate.alertReason === 'asked a question');
-  const next: Crate = { ...crate, asked, flag: flag ?? undefined };
+  const next: Crate = { ...crate, asked: turnAsked(crate), flag: flag ?? undefined };
   settle(next, (zone, alertReason) => {
     if (next.zone !== zone) {
       next.zone = zone;

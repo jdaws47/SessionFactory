@@ -32,6 +32,14 @@ export type UserFlag = 'waiting' | 'not waiting';
 /** Why a crate is waiting on you when it only needs your reply in plain text: drawn yellow, not red (blocked). */
 export const AWAITING_REPLY = ['asked a question', 'flagged by you'];
 
+/**
+ * Whether a finished turn's closing message asked you something (the factory's own verdict, whatever your flag says).
+ * Crates from before the verdict was kept show it by their alert, as long as you haven't flagged them.
+ */
+export function turnAsked(c: { asked?: boolean; flag?: UserFlag; zone: Zone; alertReason?: string }): boolean {
+  return c.asked ?? (!c.flag && c.zone === 'alert' && c.alertReason === 'asked a question');
+}
+
 /** One tracked Claude Code session (or chain of sessions linked by /clear, resume or a factory terminal). */
 export interface Crate {
   id: string;

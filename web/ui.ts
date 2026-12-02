@@ -12,6 +12,7 @@ import {
   type NewSessionRequest,
   type RenameRequest,
   type StartedReply,
+  turnAsked,
 } from '../src/shared/types';
 import { AlertNotifier } from './alerts';
 import { get, post } from './api';
@@ -446,7 +447,7 @@ export class Ui {
   private flagSwitch(c: CrateView): string {
     const awaiting = c.zone === 'alert' && AWAITING_REPLY.includes(c.alertReason ?? '');
     if (c.archived || !(awaiting || c.zone === 'dock')) return '';
-    const asked = c.asked ?? (!c.flag && awaiting);
+    const asked = turnAsked(c);
     const want: UserFlag = awaiting ? 'not waiting' : 'waiting';
     const toggle = this.act(async () => {
       await post(`/api/crates/${c.id}/flag`, { flag: (want === 'waiting') === asked ? null : want } satisfies FlagRequest);
