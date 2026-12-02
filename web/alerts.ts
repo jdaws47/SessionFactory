@@ -34,7 +34,8 @@ export class AlertNotifier {
   onState(state: FactoryState, open: (id: string) => void): void {
     for (const c of state.crates) {
       const was = this.previous.get(c.id);
-      if (this.primed && this.enabled && !c.archived && c.zone === 'alert' && was !== 'alert') this.notify(c, open);
+      // (Not for a crate you flagged yourself.)
+      if (this.primed && this.enabled && !c.archived && c.zone === 'alert' && was !== 'alert' && c.flag !== 'waiting') this.notify(c, open);
       this.previous.set(c.id, c.archived ? 'archived' : c.zone);
     }
     this.primed = true;

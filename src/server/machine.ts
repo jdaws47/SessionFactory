@@ -1,4 +1,4 @@
-import type { Crate, Zone } from '../shared/types';
+import { AWAITING_REPLY, type Crate, turnAsked, type UserFlag, type Zone } from '../shared/types';
 import type { FactoryEvent } from './events';
 import { refreshLabel, repoOf, snippet } from './labels';
 
@@ -35,7 +35,10 @@ export function endsWithQuestion(message: string | undefined): boolean {
   const last = blocks[blocks.length - 1];
   if (!last) return false;
   const isList = last.split('\n').every((line) => /^\s*([-*+]|\d+[.)])\s/.test(line));
-  const text = (isList ? blocks.slice(-2) : [last]).join('\n').replace(/`[^`\n]*`/g, '');
+  // A one-sentence closing paragraph doesn't hide the sentence just before it ("Which do you want?\n\nI'll wait.").
+  const sentences = (b: string) => b.match(/[^.?!]+(?:[.?!]+|$)/g) ?? [];
+  const before = blocks.length > 1 && !isList && sentences(last).length === 1 ? sentences(blocks[blocks.length - 2]).slice(-1) : [];
+  const text = (isList ? blocks.slice(-2) : [...before, last]).join('\n').replace(/`[^`\n]*`/g, '');
   if (DECISION.test(text)) return true;
   // Judge each question on its own: one offering alternatives ("…, or should I create one?"), or any question that
   // isn't a yes/no go-ahead, needs you; a go-ahead question alone ("Want me to start?") doesn't.
@@ -66,6 +69,40 @@ export function newCrate(ev: FactoryEvent, cleanRoot: string, id: string): Crate
   return crate;
 }
 
+/** The last `max` characters of a text (paragraphs kept), marked with … when cut. */
+function tail(text: string, max: number): string {
+  return text.length > max ? `…${text.slice(-(max - 1))}` : text;
+}
+
+/** Where a finished turn rests: as you flagged it, or else by whether its last message asked you something. */
+function settle(c: Crate, moveTo: (zone: Zone, alertReason?: string) => void): void {
+  if (c.flag === 'waiting') moveTo('alert', 'flagged by you');
+  else if (c.flag === 'not waiting') moveTo('dock');
+  else if (c.asked) moveTo('alert', 'asked a question');
+  else moveTo('dock');
+}
+
+/** Whether a crate is resting on a finished turn (at the dock, or waiting on your reply), so you can flag it. */
+export function flaggable(c: Crate): boolean {
+  return !c.archived && (c.zone === 'dock' || (c.zone === 'alert' && AWAITING_REPLY.includes(c.alertReason ?? '')));
+}
+
+/**
+ * Your own call on a finished turn: it is waiting on you (it stays in its assembler, awaiting your reply) or it isn't
+ * (it goes to the dock), whatever its last message looked like. null clears your call.
+ */
+export function applyFlag(crate: Crate, flag: UserFlag | null, at: number): Crate {
+  const next: Crate = { ...crate, asked: turnAsked(crate), flag: flag ?? undefined };
+  settle(next, (zone, alertReason) => {
+    if (next.zone !== zone) {
+      next.zone = zone;
+      next.zoneSince = at;
+    }
+    next.alertReason = zone === 'alert' ? alertReason : undefined;
+  });
+  return next;
+}
+
 /** Pure transition: returns the crate after one hook event. */
 export function applyEvent(crate: Crate, ev: FactoryEvent, jiraProjects?: string[]): Crate {
   const next: Crate = { ...crate, updatedAt: ev.at };
@@ -80,6 +117,9 @@ export function applyEvent(crate: Crate, ev: FactoryEvent, jiraProjects?: string
     }
     next.alertReason = zone === 'alert' ? alertReason : undefined;
   };
+
+  // Your flag holds for the turn you set it on: the next prompt (or a new session) starts afresh.
+  if (ev.kind === 'prompt' || ev.kind === 'start') next.flag = undefined;
 
   switch (ev.kind) {
     case 'start':
@@ -108,15 +148,16 @@ export function applyEvent(crate: Crate, ev: FactoryEvent, jiraProjects?: string
     case 'notify':
       if (ev.notificationType === 'permission_prompt') moveTo('alert', 'permission');
       else if (ev.notificationType && INPUT_NOTIFICATIONS.has(ev.notificationType)) moveTo('alert', 'input needed');
-      else if (ev.notificationType === 'idle_prompt' && !next.waitingOn && (next.zone === 'working' || (next.zone === 'alert' && next.alertReason !== 'asked a question'))) moveTo('dock');
+      else if (ev.notificationType === 'idle_prompt' && !next.waitingOn && (next.zone === 'working' || (next.zone === 'alert' && !AWAITING_REPLY.includes(next.alertReason ?? '')))) moveTo('dock');
       break;
     case 'stop':
       next.turns += 1;
       if (ev.lastMessage) next.lastMessage = snippet(ev.lastMessage, 600);
       next.waitingOn = ev.waitingOn;
+      next.asked = endsWithQuestion(ev.lastMessage);
+      if (ev.lastMessage) next.ending = tail(ev.lastMessage.trim(), 800);
       if (ev.waitingOn) moveTo('working');
-      else if (endsWithQuestion(ev.lastMessage)) moveTo('alert', 'asked a question');
-      else moveTo('dock');
+      else settle(next, moveTo);
       break;
     case 'end':
       next.endedAt = ev.at;

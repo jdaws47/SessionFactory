@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Crate, CrateView, JiraInfo } from '../shared/types';
+import type { Crate, CrateView, JiraInfo, UserFlag } from '../shared/types';
 import type { FactoryEvent } from './events';
 import type { PastSession } from './history';
 import { DEFAULT_JIRA_PROJECTS, isWithin, refreshLabel, repoOf } from './labels';
-import { applyEvent, isSyntheticPrompt, newCrate } from './machine';
+import { applyEvent, applyFlag, isSyntheticPrompt, newCrate } from './machine';
 import { assignPlacements } from './placement';
 
 export const READY_TO_SHIP_AFTER_MS = 3 * 24 * 3600 * 1000;
@@ -199,6 +199,11 @@ export class Registry {
     });
   }
 
+  /** Your own call on the crate's finished turn (see machine.applyFlag); null clears it. */
+  setFlag(id: string, flag: UserFlag | null, now: number): void {
+    this.update(id, (c) => applyFlag(c, flag, now));
+  }
+
   /** The session was renamed: the crate takes the new session name. */
   setTitle(id: string, title: string): void {
     this.update(id, (c) => {
@@ -248,12 +253,17 @@ export class Registry {
     this.update(id, (c) => (c.zone === 'storage' ? c : { ...c, zone: 'storage', zoneSince: now, endedAt: now, alertReason: undefined, waitingOn: undefined }));
   }
 
-  /** Moves crates whose Claude process has gone away (crash, closed terminal) into storage. */
-  checkLiveness(isAlive: (pid: number) => boolean, now: number): void {
+  /**
+   * Moves crates whose Claude process has gone away (crash, closed terminal) into storage. A crate whose factory
+   * terminal still runs Claude (`running`: slot → that Claude's pid) is not ended: the process it last heard from
+   * was another one started from that terminal, so it takes on the terminal's Claude again.
+   */
+  checkLiveness(isAlive: (pid: number) => boolean, now: number, running: ReadonlyMap<string, number> = new Map()): void {
     for (const c of this.all()) {
-      if (c.pid && c.zone !== 'storage' && !isAlive(c.pid)) {
-        this.put({ ...c, zone: 'storage', zoneSince: now, endedAt: now, alertReason: undefined });
-      }
+      if (!c.pid || c.zone === 'storage' || isAlive(c.pid)) continue;
+      const still = c.slot ? running.get(c.slot) : undefined;
+      if (still) this.put({ ...c, pid: still });
+      else this.put({ ...c, zone: 'storage', zoneSince: now, endedAt: now, alertReason: undefined });
     }
   }
 
