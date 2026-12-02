@@ -52,6 +52,8 @@ export interface Sprite {
 
 /** Seconds the train waits after its last crate is loaded (or unloaded) before setting off. */
 const TRAIN_DWELL = 1;
+/** A crate held up this long (a full lap of the loop takes about 15s) is reported as a likely gridlock. */
+const GRIDLOCK_SECONDS = 60;
 /** The main loop's sections, every one always running. */
 const LOOP_SECTIONS = LOOP.sections().map((_, i) => sectionKey(LOOP, i));
 
@@ -517,8 +519,13 @@ export class Scene {
     const allowed = this.claimCells(BELT_SPEED * dt);
     const blocked = new Set([...allowed].filter(([, d]) => d <= 0).map(([id]) => id));
     for (const [id, s] of this.sprites) {
-      if (!blocked.has(id)) s.waited = 0;
-      else s.waited = (s.waited ?? 0) + dt;
+      const was = s.waited ?? 0;
+      s.waited = blocked.has(id) ? was + dt : 0;
+      // Nothing times out a standoff, so a long one is reported once, with what it waits on.
+      if (was < GRIDLOCK_SECONDS && s.waited >= GRIDLOCK_SECONDS) {
+        const on = [...(this.lastBlockers.get(id) ?? [])].map((o) => `${this.crates.get(o)?.label ?? o} (${o})`);
+        console.warn(`Session Factory: ${this.crates.get(id)?.label ?? id} (${id}) has waited ${GRIDLOCK_SECONDS}s on ${on.join(', ') || 'nothing it can name'}: a gridlock?`);
+      }
     }
     // A belt section runs while it carries a crate that is moving; every section of the main loop always runs. Crates only move at
     // belt speed, and only where they hold the way (see claimCells), so the belt is what carries them.

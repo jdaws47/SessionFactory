@@ -91,7 +91,10 @@ Vitest, tests in `test/`. The state machine and registry are tested directly wit
 ```bash
 npm test
 npx vitest run test/machine.test.ts
+FUZZ=1 npx vitest run test/fuzz.test.ts   # long belt stress run (270 random floors, a few minutes); FROM/TO pick seeds
 ```
+
+The floor stress harness (`test/floor.ts`, `runFloor()`) backs both the scene's stress tests and the fuzz: no gridlock, no overlaps, no jumps, every crate settled on its server spot, and every crate carried by its belt section. Rerun the fuzz after any belt, cell or layout change.
 
 CI: `.github/workflows/test.yml` runs `npm ci`, the typecheck and the tests on every pull request (Node 22).
 

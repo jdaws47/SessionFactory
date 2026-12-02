@@ -4,11 +4,9 @@ import { sectionKey } from '../web/paint';
 import { Scene, type Sprite } from '../web/scene';
 import { WAREHOUSE_X } from '../web/warehouse';
 import type { CrateView } from '../src/shared/types';
+import { crate, runFloor } from './floor';
 import { serve } from './helpers';
 
-function crate(id: string, zone: CrateView['zone'], zoneSince: number): CrateView {
-  return { id, sessionIds: [id], cwd: '/cr', repo: 'cr', label: id, labelSource: 'auto', zone, zoneSince, turns: 2, startedAt: zoneSince, updatedAt: zoneSince, archived: false, archiveCount: 0, reactivationCount: 0 };
-}
 
 const sprite = (scene: Scene, id: string) => scene.inspect().sprites.get(id)!;
 const route = (s: Sprite) => [...s.path, ...(s.next?.path ?? [])];
@@ -33,6 +31,29 @@ describe('belt sections', () => {
     const first = offsets.get(keys[0])!;
     expect(first).toBeGreaterThan(0);
     for (const k of keys) expect(offsets.get(k)).toBeCloseTo(first, 6);
+  });
+});
+
+describe('a crate held up for good', () => {
+  it('is reported once, with the crate it waits on, rather than freezing silently', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const scene = new Scene();
+      serve(scene, [crate('A', 'dock', 100), crate('B', 'dock', 200)], 1000);
+      step(scene, 20);
+      // Force a standoff the floor never makes on its own: B is sent on up the entrance, through A, which never moves.
+      const b = sprite(scene, 'B');
+      const belt = NET.dock.track;
+      b.path = belt.between(belt.project(b), belt.total).map((p) => ({ ...p, track: belt }));
+      b.currentTo = { zone: 'working', slot: 0 };
+      step(scene, 50);
+      expect(warn).not.toHaveBeenCalled();
+      step(scene, 80);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0][0]).toContain('waited 60s on A (A)');
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 
@@ -116,108 +137,23 @@ describe('arriving at the dock', () => {
 });
 
 describe('crates never drive through each other', () => {
-  /**
-   * A floor of `count` sessions with a random change every `every` frames for 50s, then time to settle. With
-   * `archive`, a tenth of the changes archive a crate or bring one back. Reports what never settled, overlaps
-   * between crates (other than piles), the biggest single-frame move, and crates not on their server spot once settled.
-   */
-  function overlapTest(seed: number, count = 12, every = 70, { archive = false, seconds = 90 } = {}) {
-    let r = seed;
-    const rnd = () => ((r = (r * 16807) % 2147483647) - 1) / 2147483646;
-    const zones: CrateView['zone'][] = ['working', 'dock', 'dock', 'alert', 'storage'];
-    const scene = new Scene();
-    const ids = Array.from({ length: count }, (_, i) => `c${i}`);
-    let crates = ids.map((id, i) => crate(id, zones[i % zones.length], i));
-    let clock = 1000;
-    let placed = serve(scene, crates, clock);
-    const internals = scene.inspect();
-    let worst = 0;
-    let worstPair = '';
-    let overlapFrames = 0;
-    let worstJump = 0;
-    const prev = new Map<string, { x: number; y: number }>();
-    // Pairs stacked in a pile overlap by design until they have first moved apart: crates on the same spot, and a
-    // crate landing on (or lifting off) a pile.
-    const piled = new Set<string>();
-    const settled = (s: Sprite) => !s.path.length && !s.next;
-    const landing = (a: Sprite, b: Sprite) => settled(b) && a.currentTo.zone === b.at.zone && a.currentTo.slot === b.at.slot;
-    // Piles the floor starts with are piles too.
-    {
-      const start = [...internals.sprites];
-      for (let i = 0; i < start.length; i++) for (let j = i + 1; j < start.length; j++) if (Math.abs(start[i][1].x - start[j][1].x) < 1 && Math.abs(start[i][1].y - start[j][1].y) < 1) piled.add(`${start[i][0]}/${start[j][0]}`);
-    }
-    for (let f = 0; f < 60 * seconds; f++) {
-      if (f < 60 * 50 && f % every === 0) {
-        const pick = ids[Math.floor(rnd() * ids.length)];
-        clock += 1000;
-        const flip = archive && rnd() < 0.1;
-        crates = crates.map((c) =>
-          c.id !== pick ? c : flip ? { ...c, archived: !c.archived, archivedAt: clock } : { ...c, zone: zones[Math.floor(rnd() * zones.length)], zoneSince: clock },
-        );
-        placed = serve(scene, crates, clock);
-      }
-      scene.update(1 / 60);
-      const held = new Set([...Object.values(internals.cranes), internals.gantry].map((c) => c.holding));
-      const list = [...internals.sprites.entries()].filter(([id, s]) => !held.has(id) && s.phase !== 'cargo' && s.phase !== 'yard');
-      for (let i = 0; i < list.length; i++) {
-        for (let j = i + 1; j < list.length; j++) {
-          const [ia, a] = list[i];
-          const [ib, b] = list[j];
-          const key = `${ia}/${ib}`;
-          const ox = Math.max(0, 118 - Math.abs(a.x - b.x));
-          const oy = Math.max(0, 56 - Math.abs(a.y - b.y));
-          const o = (ox * oy) / (118 * 56);
-          const sameSpot = a.at.zone === b.at.zone && a.at.slot === b.at.slot && (settled(a) || settled(b));
-          const stacked = Math.abs(a.x - b.x) < 1 && Math.abs(a.y - b.y) < 1;
-          if (sameSpot || stacked || landing(a, b) || landing(b, a)) piled.add(key);
-          if (o === 0) piled.delete(key);
-          // Crates set down in the wagon sit in its pile.
-          const inWagon = (s: Sprite) => Math.abs(s.x - 1406) < 20 && Math.abs(s.y - 673) < 20;
-          if (piled.has(key) || (inWagon(a) && inWagon(b))) continue;
-          if (o > 0.1) overlapFrames++;
-          if (o > worst) {
-            worst = o;
-            worstPair = `${ia}/${ib} at frame ${f}`;
-          }
-        }
-      }
-      for (const [id, sp] of internals.sprites) {
-        // Nothing ever jumps: a frame's move is at most the fastest belt/crane/train speed allows.
-        const before = prev.get(id);
-        const moved = before ? Math.hypot(sp.x - before.x, sp.y - before.y) : 0;
-        if (before && sp.phase !== 'cargo' && sp.phase !== 'yard') worstJump = Math.max(worstJump, moved);
-        prev.set(id, { x: sp.x, y: sp.y });
-      }
-    }
-    const stuck = [...internals.sprites.entries()].filter(([, s]) => s.path.length || s.next).map(([id]) => id);
-    // Once settled, every crate on the floor stands exactly on the spot the server gave it.
-    const misplaced = crates
-      .filter((c) => !c.archived)
-      .filter((c) => {
-        const p = placed.get(c.id)!;
-        const sp = internals.sprites.get(c.id)!;
-        const spot = NET[p.area as Exclude<typeof p.area, 'warehouse'>].slots[p.slot].pos;
-        return sp.x !== spot.x || sp.y !== spot.y || sp.at.zone !== p.area || sp.at.slot !== p.slot;
-      })
-      .map((c) => c.id);
-    return { worst, worstPair, stuck, overlapFrames, worstJump, misplaced };
-  }
-
   for (const seed of [7, 42, 1234]) {
-    it(`chaotic floor (seed ${seed}): a change every second never gridlocks, crates keep apart, nothing ever jumps`, () => {
+    it(`chaotic floor (seed ${seed}): a change every second never gridlocks, crates keep apart and ride their belts, nothing ever jumps`, () => {
       // Crates stepping aside for one that arrived out of turn go round the loop (about 15s a lap): time to settle.
-      const { stuck, worstJump, overlapFrames, worstPair, misplaced } = overlapTest(seed, 12, 70, { seconds: 130 });
+      const { stuck, worstJump, overlapFrames, worstPair, misplaced, offBelt } = runFloor(seed, 12, 70, { seconds: 130 });
       expect(stuck).toEqual([]);
       expect(misplaced).toEqual([]);
       expect(overlapFrames, worstPair).toBe(0);
+      expect(offBelt).toBeUndefined();
       expect(worstJump).toBeLessThan(6);
     }, 20_000);
 
     it(`realistic floor (seed ${seed}): 8 sessions, a change every 4s, crates keep apart`, () => {
-      const { worstPair, stuck, overlapFrames, misplaced } = overlapTest(seed, 8, 240);
+      const { worstPair, stuck, overlapFrames, misplaced, offBelt } = runFloor(seed, 8, 240);
       expect(stuck).toEqual([]);
       expect(misplaced).toEqual([]);
       expect(overlapFrames, worstPair).toBe(0);
+      expect(offBelt).toBeUndefined();
     }, 20_000);
   }
 
@@ -225,10 +161,11 @@ describe('crates never drive through each other', () => {
   // cells it no longer needed, a crate kept in the dock queue while it lapped the main loop.
   for (const seed of [1, 22, 73]) {
     it(`busy floor with archiving (seed ${seed}): 16 sessions never gridlock or drive through each other`, () => {
-      const { stuck, overlapFrames, worstPair, misplaced } = overlapTest(seed, 16, 60, { archive: true, seconds: 150 });
+      const { stuck, overlapFrames, worstPair, misplaced, offBelt } = runFloor(seed, 16, 60, { archive: true, seconds: 150 });
       expect(stuck).toEqual([]);
       expect(misplaced).toEqual([]);
       expect(overlapFrames, worstPair).toBe(0);
+      expect(offBelt).toBeUndefined();
     }, 30_000);
   }
 });
