@@ -743,6 +743,16 @@ textarea:focus {
   padding: 6px;
 }
 
+/* The waiting-on-you switch: an empty yellow flag when off, filled when on. */
+.icon.flag {
+  color: #a89f6b;
+}
+
+.icon.flag.on,
+.icon.flag:hover {
+  color: #facc15;
+}
+
 .linkish {
   font: inherit;
   font-size: 12px;

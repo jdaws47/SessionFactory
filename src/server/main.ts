@@ -1,13 +1,15 @@
 import path from 'node:path';
 import type { WebSocket } from 'ws';
 import type { Crate, FactoryState, HopperReply, HopperTicket, ImportReply, LabelArchiveReply, ResumeReply, ServerMessage, StartedReply } from '../shared/types';
-import { CLAUDE_PROJECTS_DIR, CLEAN_ROOT, DIST_DIR, EVENTS_DIR, HOST, PORT, REGISTRY_FILE, REPO_DIR, RUN_DIR } from './config';
+import { CLAUDE_PROJECTS_DIR, CLEAN_ROOT, DATA_DIR, DIST_DIR, EVENTS_DIR, HOST, PORT, REGISTRY_FILE, REPO_DIR, RUN_DIR } from './config';
 import { FactoryServer, HttpError } from './http';
 import { handoffBlocker } from './handoff';
 import { scanHistory } from './history';
 import { EventIngestor } from './ingest';
 import { crateMatchesTicket, Jira, JIRA_KEY_RE } from './jira';
 import { DEFAULT_JIRA_PROJECTS, snippet } from './labels';
+import { FlagLog } from './flaglog';
+import { flaggable } from './machine';
 import { Registry } from './registry';
 import { claudeCommand, newSlot, SLOT_RE, Terminals } from './terminals';
 
@@ -21,6 +23,7 @@ function isAlive(pid: number): boolean {
 }
 
 const registry = new Registry(REGISTRY_FILE, CLEAN_ROOT);
+const flagLog = new FlagLog(path.join(DATA_DIR, 'flag-calls.json'));
 const ingestor = new EventIngestor(EVENTS_DIR, registry);
 const terminalsAvailable = await Terminals.available();
 const terminals = new Terminals(path.join(RUN_DIR, 'tmux.sock'), path.join(REPO_DIR, 'tmux.conf'), CLEAN_ROOT);
@@ -135,6 +138,16 @@ app.route('POST', '/api/crates/:id/rename', async (body, { id }) => {
   if (crate.zone !== 'dock' && crate.zone !== 'intake') throw new HttpError(409, 'Claude is busy in this session; rename it once it is waiting for you.');
   await terminals.sendLine(crate.slot!, `/rename ${name}`);
   registry.setTitle(id, name);
+});
+/** Your own call on a finished turn: waiting on you or not, pinned until your next prompt. */
+app.route('POST', '/api/crates/:id/flag', (body, { id }) => {
+  const crate = crateOr404(id);
+  const flag = body.flag === 'waiting' || body.flag === 'not waiting' ? body.flag : body.flag === null ? null : undefined;
+  if (flag === undefined) throw new HttpError(400, 'flag must be "waiting", "not waiting" or null.');
+  if (!flaggable(crate)) throw new HttpError(409, 'Only a session resting on a finished turn can be flagged.');
+  const now = Date.now();
+  flagLog.record(crate, flag, now);
+  registry.setFlag(id, flag, now);
 });
 app.route('POST', '/api/crates/:id/unlink-jira', (_b, { id }) => {
   crateOr404(id);
@@ -264,6 +277,17 @@ app.socket('/ws/term/:slot', (ws, { slot }, query) => {
   ws.on('close', () => term.kill());
 });
 
+/** Ends crates whose Claude has gone, unless their factory terminal still runs one (see Registry.checkLiveness). */
+async function checkLiveness(): Promise<void> {
+  const running = new Map<string, number>();
+  for (const c of registry.all()) {
+    if (!c.slot || !c.pid || c.zone === 'storage' || isAlive(c.pid) || !terminals.liveSlots.has(c.slot)) continue;
+    const pid = await terminals.claudePid(c.slot);
+    if (pid) running.set(c.slot, pid);
+  }
+  registry.checkLiveness(isAlive, Date.now(), running);
+}
+
 registry.onChange(() => {
   broadcast();
   noticeEndedTerminals();
@@ -271,7 +295,13 @@ registry.onChange(() => {
 ingestor.start();
 await terminals.refresh();
 // No hook fires when a session dies without ending (crash, terminal closed), so this one check stays a poll.
-const liveness = setInterval(() => registry.checkLiveness(isAlive, Date.now()), 60_000);
+// A sweep still running (a slow tmux) skips the next tick rather than stacking up behind it.
+let checking = false;
+const liveness = setInterval(() => {
+  if (checking) return;
+  checking = true;
+  void checkLiveness().finally(() => (checking = false));
+}, 60_000);
 const jiraPoll = setInterval(() => void pollJira(), 5 * 60_000);
 setTimeout(() => void pollJira(), 5000);
 

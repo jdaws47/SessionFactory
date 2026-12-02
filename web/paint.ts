@@ -2,7 +2,7 @@
  * Canvas painting for the factory and warehouse: the palette, small drawing helpers, and painters for scenery,
  * belts, machines, cranes and the operator. Everything here draws from its arguments only and keeps no scene state.
  */
-import type { CrateView } from '../src/shared/types';
+import { AWAITING_REPLY, type CrateView } from '../src/shared/types';
 import { ALL_TRACKS, JUNCTIONS, type Track } from './belts';
 import { AREAS, type Area, H, MACHINE_H, MACHINE_W, OPERATOR, type Point, TRAIN_Y, W } from './layout';
 import type { Crane } from './crane';
@@ -284,9 +284,14 @@ export function modeOf(crate: CrateView | undefined): MachineMode {
   return crate.zone === 'alert' ? 'jammed' : 'working';
 }
 
-/** Jam colours: red when blocked on a prompt, yellow when its last message asked you something. */
+/** Waiting on your reply in plain text rather than blocked on a prompt. */
+export function awaitingReply(crate: CrateView | undefined): boolean {
+  return !!crate && crate.zone === 'alert' && AWAITING_REPLY.includes(crate.alertReason ?? '');
+}
+
+/** Jam colours: red when blocked on a prompt, yellow when it only awaits your reply (it asked you, or you flagged it). */
 export function jamColors(crate: CrateView | undefined): { fill: string; glow: string; cog: string; ink: string } {
-  return crate?.alertReason === 'asked a question'
+  return awaitingReply(crate)
     ? { fill: C.awaiting, glow: 'rgba(250,204,21,0.5)', cog: '#fde047', ink: '#1c1917' }
     : { fill: C.alert, glow: 'rgba(239,68,68,0.5)', cog: '#f87171', ink: '#fff' };
 }
@@ -335,7 +340,7 @@ export function machineFront(ctx: CanvasRenderingContext2D, pos: Point, t: numbe
   const mode = modeOf(crate);
   const jam = jamColors(crate);
   const color = mode === 'working' ? C.amber : mode === 'jammed' ? jam.cog : '#5b5f66';
-  const awaiting = crate?.alertReason === 'asked a question';
+  const awaiting = awaitingReply(crate);
   const spin = mode === 'working' ? t / 750 : mode === 'jammed' && !awaiting ? strain(t, pos.x) : 0;
   cog(ctx, pos.x - MACHINE_W / 2 + 10, pos.y + 6, 22, spin, color);
   cog(ctx, pos.x + MACHINE_W / 2 - 10, pos.y + 6, 22, -spin, color);

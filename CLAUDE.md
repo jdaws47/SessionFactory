@@ -46,6 +46,7 @@ src/server/
   placement.ts        Pure placement: where every crate goes (area, spot, pile order, dock/intake order). The single source of truth
   labels.ts           Repo, Jira-key and label derivation; clean-room boundary check
   registry.ts         Persistent crate store (data/registry.json), session linking, archive, liveness
+  flaglog.ts          Your waiting-on-you flag calls that disagree with the factory (data/flag-calls.json), to learn from
   ingest.ts           Drains data/events/ into the registry (fs.watch + polling)
   history.ts          Imports metadata of past clean-room sessions from ~/.claude/projects as archived crates
   jira.ts             Read-only Jira via the vida-jira CLI (assigned tickets, statuses); never writes

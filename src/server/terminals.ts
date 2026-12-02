@@ -5,6 +5,8 @@ import { promisify } from 'node:util';
 import pty, { type IPty } from 'node-pty';
 
 const run = promisify(execFile);
+/** tmux and ps answer at once; one that hangs is given up on rather than holding up whoever asked. */
+const TIMEOUT = { timeout: 10_000 };
 
 export const SLOT_RE = /^sf-[a-z0-9]{4,16}$/;
 
@@ -48,7 +50,7 @@ export class Terminals {
   }
 
   private tmux(args: string[]): Promise<{ stdout: string }> {
-    return run('tmux', ['-S', this.socket, '-f', this.config, ...args]);
+    return run('tmux', ['-S', this.socket, '-f', this.config, ...args], TIMEOUT);
   }
 
   static async available(): Promise<boolean> {
@@ -76,6 +78,20 @@ export class Terminals {
     const changed = next.size !== this.live.size || [...next].some((s) => !this.live.has(s));
     this.live = next;
     return changed;
+  }
+
+  /** The Claude process running in a factory terminal (a child of its shell), if there is one. */
+  async claudePid(slot: string): Promise<number | undefined> {
+    try {
+      const { stdout } = await this.tmux(['list-panes', '-t', slot, '-F', '#{pane_pid}']);
+      const shell = Number(stdout.trim().split('\n')[0]);
+      if (!shell) return undefined;
+      const { stdout: kids } = await run('ps', ['-o', 'pid=,comm=', '--ppid', String(shell)], TIMEOUT);
+      const line = kids.split('\n').find((l) => /\sclaude/.test(l));
+      return line ? Number(line.trim().split(/\s+/)[0]) : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   async start(slot: string, command: string): Promise<void> {

@@ -26,6 +26,20 @@ export interface JiraInfo {
   checkedAt?: number;
 }
 
+/** Your call on a finished turn: the session is waiting on you, or it isn't. */
+export type UserFlag = 'waiting' | 'not waiting';
+
+/** Why a crate is waiting on you when it only needs your reply in plain text: drawn yellow, not red (blocked). */
+export const AWAITING_REPLY = ['asked a question', 'flagged by you'];
+
+/**
+ * Whether a finished turn's closing message asked you something (the factory's own verdict, whatever your flag says).
+ * Crates from before the verdict was kept show it by their alert, as long as you haven't flagged them.
+ */
+export function turnAsked(c: { asked?: boolean; flag?: UserFlag; zone: Zone; alertReason?: string }): boolean {
+  return c.asked ?? (!c.flag && c.zone === 'alert' && c.alertReason === 'asked a question');
+}
+
 /** One tracked Claude Code session (or chain of sessions linked by /clear, resume or a factory terminal). */
 export interface Crate {
   id: string;
@@ -46,6 +60,12 @@ export interface Crate {
   zone: Zone;
   zoneSince: number;
   alertReason?: string;
+  /** Your own call on a finished turn, pinned until your next prompt (see machine.applyFlag). */
+  flag?: UserFlag;
+  /** Whether the last turn's closing message asked you something (its own verdict, whatever your flag says). */
+  asked?: boolean;
+  /** How that message ended (its last stretch, paragraphs kept), for your flag calls on it. */
+  ending?: string;
   lastTool?: string;
   /** Set while a finished turn is paused on background work; the crate stays in a machine. */
   waitingOn?: string;
@@ -105,6 +125,10 @@ export interface RenameRequest {
 }
 export interface ArchiveRequest {
   endSession?: boolean;
+}
+export interface FlagRequest {
+  /** null clears your flag. */
+  flag: UserFlag | null;
 }
 export interface LabelArchiveRequest {
   label: string;
