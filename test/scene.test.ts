@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { LOOP, NET } from '../web/belts';
+import { sectionKey } from '../web/paint';
 import { Scene, type Sprite } from '../web/scene';
 import { WAREHOUSE_X } from '../web/warehouse';
 import type { CrateView } from '../src/shared/types';
@@ -20,6 +21,20 @@ function step(scene: Scene, seconds: number, until?: () => boolean): void {
     if (until?.()) return;
   }
 }
+
+describe('belt sections', () => {
+  it('every section of the main loop runs, all together, while the rest of an idle floor stands still', () => {
+    const scene = new Scene();
+    step(scene, 1);
+    const offsets = scene.inspect().beltOffset;
+    const keys = LOOP.sections().map((_, i) => sectionKey(LOOP, i));
+    expect(keys.length).toBeGreaterThan(1);
+    expect([...offsets.keys()].sort()).toEqual([...keys].sort());
+    const first = offsets.get(keys[0])!;
+    expect(first).toBeGreaterThan(0);
+    for (const k of keys) expect(offsets.get(k)).toBeCloseTo(first, 6);
+  });
+});
 
 describe('leaving the dock', () => {
   it('a crate resumed before it reaches the dock turns back on the loop', () => {

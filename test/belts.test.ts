@@ -106,14 +106,41 @@ describe('belt network', () => {
     for (const j of JUNCTIONS.filter((k) => k.kind === 'merger')) expect(ALL_TRACKS.indexOf(j.branch)).toBeLessThan(ALL_TRACKS.indexOf(j.main));
   });
 
+  it('no belt feeds straight into another: one only ends where the next starts inside a machine', () => {
+    const machines = Object.values(NET).flatMap((z) => z.slots.map((s) => s.pos));
+    const fed: string[] = [];
+    for (const a of ALL_TRACKS) {
+      if (a.closed) continue;
+      const end = a.pts[a.pts.length - 1];
+      for (const b of ALL_TRACKS) {
+        if (b === a || b.closed || Math.hypot(b.pts[0].x - end.x, b.pts[0].y - end.y) >= 1) continue;
+        if (!machines.some((m) => Math.hypot(m.x - end.x, m.y - end.y) < 1)) fed.push(`${Math.round(end.x)},${Math.round(end.y)}`);
+      }
+    }
+    expect(fed).toEqual([]);
+  });
+
+  it('every belt is cut into sections at its junctions, and nowhere else', async () => {
+    const { JUNCTIONS } = await import('../web/belts');
+    for (const t of ALL_TRACKS) {
+      const at = JUNCTIONS.filter((j) => j.main === t).map((j) => t.project(j.at));
+      for (const s of t.splits) expect(at.some((a) => Math.abs(a - s) < 1)).toBe(true);
+      for (const a of at) if (t.closed || (a > 1 && a < t.total - 1)) expect(t.splits.some((s) => Math.abs(a - s) < 1)).toBe(true);
+    }
+    expect(LOOP.splits.length).toBeGreaterThan(1);
+  });
+
   it('belts only ever meet at a splitter or a merger: none runs into or across another anywhere else', async () => {
     const { ALL_TRACKS, JUNCTIONS } = await import('../web/belts');
     const BELT = 30;
-    // Two belts joined end to start (a spot between them, or one carrying straight on into the other) also touch.
-    const joined = (a: Track, b: Track) => {
-      const close = (p: { x: number; y: number }, q: { x: number; y: number }) => Math.hypot(p.x - q.x, p.y - q.y) < 1;
-      return close(a.pts[a.pts.length - 1], b.pts[0]) || close(b.pts[b.pts.length - 1], a.pts[0]);
+    // A belt into a machine and the belt out of it meet inside the machine.
+    const machines = Object.values(NET).flatMap((z) => z.slots.map((s) => s.pos));
+    const close = (p: { x: number; y: number }, q: { x: number; y: number }) => Math.hypot(p.x - q.x, p.y - q.y) < 1;
+    const into = (a: Track, b: Track) => {
+      const end = a.pts[a.pts.length - 1];
+      return close(end, b.pts[0]) && machines.some((m) => close(m, end));
     };
+    const joined = (a: Track, b: Track) => into(a, b) || into(b, a);
     const meetings: string[] = [];
     for (const a of ALL_TRACKS) {
       for (const b of ALL_TRACKS) {
@@ -145,8 +172,10 @@ describe('belt network', () => {
       const pts = travel({ zone: 'dock', slot }, { zone: 'working', slot: 0 });
       expect(pts.some((p) => p.track === chutes[slot].track)).toBe(true);
       expect(pts.some((p) => p.track === lane)).toBe(true);
-      // Only the front spot carries on along the entrance; the others drop straight down their chutes.
-      expect(pts.some((p) => p.track === NET.dock.track)).toBe(slot === 0);
+      // Every spot rides the entrance on to its splitter and only switches belts there: belts only change at junctions.
+      const off = pts.findIndex((p) => p.track !== NET.dock.track);
+      expect(off).toBeGreaterThan(0);
+      if (slot !== 0) expect(Math.hypot(pts[off - 1].x - chutes[slot].track.pts[0].x, pts[off - 1].y - chutes[slot].track.pts[0].y)).toBeLessThan(0.01);
     }
     // The front spot sits on straight belt, its crate clear of the entrance's turn down in front of it.
     const turn = NET.dock.track.bends.find((b) => b.y === NET.dock.slots[0].pos.y && b.x < NET.dock.slots[0].pos.x)!;

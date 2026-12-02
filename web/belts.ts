@@ -14,7 +14,7 @@ export interface Pose extends Point {
 export class Track {
   readonly len: number[] = [0];
   readonly total: number;
-  /** Distances where independent belt sections meet (accumulation joints). Empty = one section. */
+  /** Distances where its sections meet: its junctions (set once the network is built). Empty = one section. */
   splits: number[] = [];
 
   constructor(
@@ -303,31 +303,26 @@ function dockLine(): ZoneNet {
     { x: turn - R, y: RETURN_Y },
   ]);
   const slots = trackSlots(entrance, spotsAt);
-  // Each spot's belt section ends at the splitter in front of it (the splitters stand where the joints would be); the
-  // front spot's runs on round the entrance's turn down, with no joint on the bend.
-  entrance.splits = spotsAt
-    .slice(1)
-    .map((p) => entrance.project({ x: p.x - CHUTE_AHEAD, y: DOCK_Y }))
-    .sort((a, b) => a - b);
   const backAt = spotsAt.length - 1;
   const back = spotsAt[backAt];
-  // The back spot's chute is where the return lane starts: one belt from the back spot, down, along under the queue
-  // and up to the loop.
+  // The back spot's chute is where the return lane starts: one belt from the splitter ahead of the back spot, down,
+  // along under the queue and up to the loop. Like every chute it leaves the entrance at its splitter, so the entrance
+  // runs as one belt up to there.
   const lane = belt([
-    back,
+    { x: back.x - CHUTE_AHEAD + R, y: DOCK_Y },
     { x: back.x - CHUTE_AHEAD, y: DOCK_Y },
     { x: back.x - CHUTE_AHEAD, y: RETURN_Y },
     { x: DOCK_OUT_X, y: RETURN_Y },
     { x: DOCK_OUT_X, y: LANE_BOTTOM },
     { x: DOCK_OUT_X - R, y: LANE_BOTTOM },
   ]);
-  // The spots in between have their own chutes: from the spot, down at the splitter ahead of it, onto the return lane.
+  // The spots in between have their own chutes: down from the splitter ahead of the spot onto the return lane.
   const chutes = spotsAt.map((p, i) => {
     if (i === 0) return { track: entrance, mergeS: lane.project(entrance.pts[entrance.pts.length - 1]) };
     if (i === backAt) return { track: lane, mergeS: 0 };
     const down = p.x - CHUTE_AHEAD;
     const merge = { x: down - R, y: RETURN_Y };
-    return { track: belt([p, { x: down, y: DOCK_Y }, { x: down, y: RETURN_Y }, merge]), mergeS: lane.project(merge) };
+    return { track: belt([{ x: down + R, y: DOCK_Y }, { x: down, y: DOCK_Y }, { x: down, y: RETURN_Y }, merge]), mergeS: lane.project(merge) };
   });
   return {
     track: entrance,
@@ -444,6 +439,12 @@ function findJunctions(tracks: Track[]): Junction[] {
 
 export const JUNCTIONS: Junction[] = findJunctions(ALL_TRACKS);
 
+// Every belt is cut into sections at its junctions, and only there: a section runs or stands still as one.
+for (const t of ALL_TRACKS) {
+  const at = JUNCTIONS.filter((j) => j.main === t).map((j) => Math.round(t.project(j.at) * 2) / 2);
+  t.splits = [...new Set(at)].filter((s) => t.closed || (s > 1 && s < t.total - 1)).sort((a, b) => a - b);
+}
+
 /** A point on a crate's route, tagged with the belt carrying it there (none for slots and the hopper drop). */
 export interface Waypoint extends Point {
   track?: Track;
@@ -477,10 +478,14 @@ function arrive(zoneName: Area, slot: number): Waypoint[] {
 function downChute(slot: number): Waypoint[] {
   const { track: lane, chutes } = NET.dock.exit!;
   const chute = chutes[slot];
-  if (chute.track === lane) return on(lane, lane.pts);
+  const entrance = NET.dock.track;
+  const from = (NET.dock.slots[slot] as TrackSlot).s;
   // The front spot's way out is the entrance carrying on from it.
-  const from = chute.track === NET.dock.track ? (NET.dock.slots[slot] as TrackSlot).s : 0;
-  return [...on(chute.track, chute.track.between(from, chute.track.total)), ...on(lane, lane.between(chute.mergeS, lane.total))];
+  if (chute.track === entrance) return [...on(entrance, entrance.between(from, entrance.total)), ...on(lane, lane.between(chute.mergeS, lane.total))];
+  // Any other spot rides the entrance up to its splitter, then down its chute.
+  const ride = on(entrance, entrance.between(from, entrance.project(chute.track.pts[0])));
+  if (chute.track === lane) return [...ride, ...on(lane, lane.pts)];
+  return [...ride, ...on(chute.track, chute.track.pts), ...on(lane, lane.between(chute.mergeS, lane.total))];
 }
 
 /**
@@ -490,20 +495,11 @@ function downChute(slot: number): Waypoint[] {
 export function leaveDockFrom(s: number, to: SlotRef): Waypoint[] {
   const z = NET.dock;
   const { track: lane, chutes } = z.exit!;
-  // Where each chute leaves the entrance: where its turn down begins, a corner's radius before the corner itself
-  // (the front chute's is the entrance's end).
-  const turns = chutes.map((c) => {
-    // The entrance itself carries on into the front spot's way out.
-    if (c.track === z.track) return { chute: c, from: z.track.total, at: z.track.total };
-    const from = Math.max(0, Math.hypot(c.track.bends[0].x - c.track.pts[0].x, c.track.bends[0].y - c.track.pts[0].y) - R);
-    return { chute: c, from, at: Math.min(z.track.project(c.track.at(from)), z.track.total) };
-  });
+  // Where each chute leaves the entrance: at its splitter (the front chute's is the entrance's end).
+  const turns = chutes.map((c) => ({ chute: c, at: c.track === z.track ? z.track.total : z.track.project(c.track.pts[0]) }));
   const next = turns.filter((t) => t.at >= s - 1).sort((a, b) => a.at - b.at)[0];
-  const chuteFrom = next.from;
-  const rest =
-    next.chute.track === lane
-      ? on(lane, lane.between(chuteFrom, lane.total))
-      : [...(next.chute.track === z.track ? [] : on(next.chute.track, next.chute.track.between(chuteFrom, next.chute.track.total))), ...on(lane, lane.between(next.chute.mergeS, lane.total))];
+  const chute = next.chute.track;
+  const rest = chute === lane ? on(lane, lane.pts) : [...(chute === z.track ? [] : on(chute, chute.pts)), ...on(lane, lane.between(next.chute.mergeS, lane.total))];
   return [...on(z.track, z.track.between(s, next.at)), ...rest, ...on(LOOP, LOOP.between(z.exitLoopS, NET[to.zone].entryLoopS)), ...arrive(to.zone, to.slot)];
 }
 

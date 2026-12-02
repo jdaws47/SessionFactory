@@ -72,8 +72,9 @@ Factory terminals: the server starts `tmux new-session -e SF_SLOT=<slot>` in cle
 
 State flow: Claude hook → `hooks/emit-event` → `data/events/*.json` → `EventIngestor` → `Registry.ingest` → `applyEvent` → websocket broadcast → `Scene.setCrates`.
 
-Motion (belt-locked physics): a crate moves only at belt speed, carried by its belt; a belt (section) runs while it
-carries a moving crate, and the main loop always runs. A crate only moves into belt cells it holds, and it takes every cell up to the next
+Motion (belt-locked physics): a crate moves only at belt speed, carried by its belt. Every belt is cut into sections at
+its junctions and nowhere else (turns stay within one belt, and no belt feeds straight into another); a section runs
+while it carries a moving crate, and every section of the main loop always runs. A crate only moves into belt cells it holds, and it takes every cell up to the next
 place it can stop without being in anyone's way, or none (railway-style interlocking, `cells.ts`). Cranes claim the
 belt cell they set a crate down on, and only start a job they can finish. Nothing eases through or gives way on a
 timer: when crates gridlock, fix the rule or the layout that let them.

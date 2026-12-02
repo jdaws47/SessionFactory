@@ -52,6 +52,8 @@ export interface Sprite {
 
 /** Seconds the train waits after its last crate is loaded (or unloaded) before setting off. */
 const TRAIN_DWELL = 1;
+/** The main loop's sections, every one always running. */
+const LOOP_SECTIONS = LOOP.sections().map((_, i) => sectionKey(LOOP, i));
 
 
 export class Scene {
@@ -64,7 +66,7 @@ export class Scene {
   private staticKey = '';
   /** How far each belt section has travelled (key "belt:section"); sections only advance while carrying something. */
   private beltOffset = new Map<string, number>();
-  private running = new Set<string>([sectionKey(LOOP, 0)]);
+  private running = new Set<string>(LOOP_SECTIONS);
   private lastCrates: CrateView[] = [];
   private cranes = { storage: new Crane(YARD.home), freight: new Crane(FREIGHT.home) };
   readonly train = new Train();
@@ -148,6 +150,7 @@ export class Scene {
       drawOrder: () => this.drawOrder(),
       pileOffset: (s: Sprite) => this.pileOffset(s),
       covered: (s: Sprite) => this.covered(s),
+      beltOffset: this.beltOffset as ReadonlyMap<string, number>,
     };
   }
   /** A recalled crate's train has left the warehouse while you watched; follow it once it crosses the page edge. */
@@ -517,9 +520,9 @@ export class Scene {
       if (!blocked.has(id)) s.waited = 0;
       else s.waited = (s.waited ?? 0) + dt;
     }
-    // A belt (section) runs while it carries a crate that is moving; the main loop always runs. Crates only move at
+    // A belt section runs while it carries a crate that is moving; every section of the main loop always runs. Crates only move at
     // belt speed, and only where they hold the way (see claimCells), so the belt is what carries them.
-    this.running = new Set([sectionKey(LOOP, 0)]);
+    this.running = new Set(LOOP_SECTIONS);
     for (const [id, s] of this.sprites) {
       if ((!s.path.length && !s.next) || blocked.has(id)) continue;
       const target = s.path[0] ?? s.next?.path[0];
