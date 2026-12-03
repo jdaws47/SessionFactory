@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ALL_TRACKS, fromHopper, LANE_BOTTOM, LANE_TOP, LOOP, NET, type Track, travel, YARD } from '../web/belts';
-import type { Area, Point } from '../web/layout';
+import { type Area, CRATE_W, type Point } from '../web/layout';
 
 const zones = Object.keys(NET) as Area[];
 const allSlots = zones.flatMap((zone) => NET[zone].slots.map((_, slot) => ({ zone, slot })));
@@ -88,8 +88,8 @@ describe('belt network', () => {
     // parked either side of it (118px wide; the block is 34px).
     expect(splitters).toHaveLength(xs.length - 1);
     for (let i = 1; i < xs.length; i++) {
-      expect(splitters[i - 1] - 17).toBeGreaterThanOrEqual(xs[i - 1] + 59);
-      expect(splitters[i - 1] + 17).toBeLessThanOrEqual(xs[i] - 59 + 2);
+      expect(splitters[i - 1] - 17).toBeGreaterThanOrEqual(xs[i - 1] + CRATE_W / 2);
+      expect(splitters[i - 1] + 17).toBeLessThanOrEqual(xs[i] - CRATE_W / 2 + 2);
     }
     // Every spot sits centred on the same stretch of straight belt: half a spot to the splitter (or, at the front, the
     // entrance's turn down) ahead of it, and to the splitter behind it. No joint sits on the front's bend.
@@ -179,7 +179,7 @@ describe('belt network', () => {
     }
     // The front spot sits on straight belt, its crate clear of the entrance's turn down in front of it.
     const turn = NET.dock.track.bends.find((b) => b.y === NET.dock.slots[0].pos.y && b.x < NET.dock.slots[0].pos.x)!;
-    expect(NET.dock.slots[0].pos.x - 59 - (turn.x + 22)).toBeGreaterThanOrEqual(0);
+    expect(NET.dock.slots[0].pos.x - CRATE_W / 2 - (turn.x + 22)).toBeGreaterThanOrEqual(0);
   });
 
   it('a crate turning down its chute stays clear of the crate on the spot ahead, and the front spot clear of the return lane\'s climb', async () => {

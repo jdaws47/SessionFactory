@@ -12,7 +12,8 @@
     "build": "vite build",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "hooks": "node scripts/hooks.mjs"
+    "hooks": "node scripts/hooks.mjs",
+    "snapshot": "tsx scripts/snapshot.ts"
   },
   "engines": {
     "node": ">=22"
@@ -26,6 +27,7 @@
   "devDependencies": {
     "@types/node": "22.18.0",
     "@types/ws": "8.18.1",
+    "canvas": "3.2.3",
     "tsx": "4.23.15",
     "typescript": "5.9.3",
     "vite": "8.3.5",

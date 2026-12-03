@@ -26,6 +26,9 @@ npm run dev:web
 npm test
 npm run typecheck
 
+# Paint the floor headless to a PNG (made-up crates, no server): seconds to settle, output, optional warehouse view
+npm run snapshot -- 25 test/.tmp/snapshot.png [warehouse]
+
 # Observe-only hooks in clean-room/.claude/settings.local.json
 npm run hooks -- status | install | remove
 ```
@@ -53,10 +56,12 @@ src/server/
   terminals.ts        tmux bridge: start/kill factory terminals, attach via node-pty; claudeCommand() builds the scrub-in line
   http.ts             Localhost-only HTTP + websocket server (Host/Origin checked)
   main.ts             Wiring, REST routes, state broadcast
+scripts/snapshot.ts   Headless render of the floor to a PNG (node-canvas), for checking the art without a browser
 web/
   layout.ts           Fixed 1600x900 floor: areas and props
   scene.ts            Crate simulation (belts, piles, cranes, train, warehouse) and the scene's own draw passes
   paint.ts            Stateless painting: palette, drawing helpers, scenery, belts, machines, cranes, operator
+  sprites.ts          Kenney Tiny Factory tile sheet (assets/tiny-factory, CC0): 16px tiles drawn at 2x, indexed in TILES
   belts.ts            One-way belt network: clockwise loop; one belt per zone (loop → zone → loop); every slot is on a
                       zone belt (dock/intake queues) or has its own in/out branch (assemblers, alert, storage). travel() routes.
                       Belts are one-way and never cross: they only meet at JUNCTIONS, found from the network (a belt

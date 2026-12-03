@@ -23,15 +23,15 @@ export interface AreaDef extends Rect {
 
 export const W = 1600;
 export const H = 900;
-export const CRATE_W = 118;
-export const CRATE_H = 56;
+export const CRATE_W = 32;
+export const CRATE_H = 32;
 
 
 
 /** The hopper's mouth sits just above where new crates land on the intake belt (belts.HOPPER_DROP). */
 export const HOPPER: Rect = { x: 85, y: 112, w: 120, h: 84 };
-export const MACHINE_W = 148;
-export const MACHINE_H = 76;
+export const MACHINE_W = 112;
+export const MACHINE_H = 64;
 export const TRAIN_Y = 688;
 /** The operator stands below the dock's return lane, under the front spot (clear of the entrance's turn down). */
 export const OPERATOR: Point = { x: DOCK_FRONT_X, y: 742 };
@@ -107,10 +107,25 @@ function contents(area: Area): Rect[] {
   }
 }
 
-/** Platforms size themselves to their contents, plus padding and a header strip for the title. */
-export const AREAS: Record<Area, AreaDef> = Object.fromEntries(
+const SIZED = Object.fromEntries(
   (Object.keys(TITLES) as Area[]).map((area) => {
     const b = bounds(contents(area));
     return [area, { ...TITLES[area], x: b.x - PAD, y: b.y - PAD - HEADER, w: b.w + PAD * 2, h: b.h + PAD * 2 + HEADER }];
+  }),
+) as Record<Area, AreaDef>;
+const ABOVE: Area[] = ['intake', 'working', 'storage'];
+const BELOW: Area[] = ['freight', 'dock'];
+const TOP_EDGE = Math.max(...ABOVE.map((a) => SIZED[a].y + SIZED[a].h));
+const BOTTOM_EDGE = Math.min(...BELOW.map((a) => SIZED[a].y));
+
+/**
+ * Platforms size themselves to their contents, plus padding and a header strip for the title, then stretch so the
+ * edges facing the main loop line up on each side.
+ */
+export const AREAS: Record<Area, AreaDef> = Object.fromEntries(
+  (Object.keys(SIZED) as Area[]).map((area) => {
+    const a = SIZED[area];
+    if (ABOVE.includes(area)) return [area, { ...a, h: TOP_EDGE - a.y }];
+    return [area, { ...a, y: BOTTOM_EDGE, h: a.y + a.h - BOTTOM_EDGE }];
   }),
 ) as Record<Area, AreaDef>;

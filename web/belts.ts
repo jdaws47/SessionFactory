@@ -180,6 +180,12 @@ export const LOOP = new Track(
     true,
   ),
   true,
+  [
+    { x: LOOP_LEFT, y: LANE_TOP },
+    { x: LOOP_RIGHT, y: LANE_TOP },
+    { x: LOOP_RIGHT, y: LANE_BOTTOM },
+    { x: LOOP_LEFT, y: LANE_BOTTOM },
+  ],
 );
 
 /** Zone belt for a zone above the loop: in-leg on the left, out-leg on the right. */

@@ -1,5 +1,6 @@
 import type { CrateView } from '../src/shared/types';
 import { BELT_SPEED, NET } from '../web/belts';
+import { CRATE_H, CRATE_W } from '../web/layout';
 import { sectionKey } from '../web/paint';
 import { Scene, type Sprite } from '../web/scene';
 import { serve } from './helpers';
@@ -91,9 +92,9 @@ export function runFloor(seed: number, count = 12, every = 70, { archive = false
         const [ia, a] = list[i];
         const [ib, b] = list[j];
         const key = `${ia}/${ib}`;
-        const ox = Math.max(0, 118 - Math.abs(a.x - b.x));
-        const oy = Math.max(0, 56 - Math.abs(a.y - b.y));
-        const o = (ox * oy) / (118 * 56);
+        const ox = Math.max(0, CRATE_W - Math.abs(a.x - b.x));
+        const oy = Math.max(0, CRATE_H - Math.abs(a.y - b.y));
+        const o = (ox * oy) / (CRATE_W * CRATE_H);
         const sameSpot = a.at.zone === b.at.zone && a.at.slot === b.at.slot && (settled(a) || settled(b));
         const stacked = Math.abs(a.x - b.x) < 1 && Math.abs(a.y - b.y) < 1;
         if (sameSpot || stacked || landing(a, b) || landing(b, a)) piled.add(key);

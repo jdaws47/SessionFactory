@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { LOOP, NET } from '../web/belts';
 import { sectionKey } from '../web/paint';
 import { Scene, type Sprite } from '../web/scene';
+import { CRATE_H, CRATE_W } from '../web/layout';
 import { WAREHOUSE_X } from '../web/warehouse';
 import type { CrateView } from '../src/shared/types';
 import { crate, runFloor } from './floor';
@@ -534,19 +535,19 @@ describe('warehouse layout', () => {
     const p = STACKS.platform;
     const train = { left: TRAIN.warehouseX - TRAIN.half, right: TRAIN.warehouseX + TRAIN.half, top: TRAIN.railY - 34, bottom: TRAIN.railY + 42 };
     // The wagon fits a crate between the engines.
-    expect(TRAIN.wagonW).toBeGreaterThanOrEqual(118 + 4);
+    expect(TRAIN.wagonW).toBeGreaterThanOrEqual(CRATE_W + 4);
     expect(TRAIN.half * 2 - 80).toBeGreaterThanOrEqual(TRAIN.wagonW);
     expect(SPOTS.length).toBeGreaterThanOrEqual(90);
     for (const c of SPOTS) {
-      const clearOfTrain = c.x + 59 < train.left || c.x - 59 > train.right || c.y + 28 < train.top || c.y - 28 > train.bottom;
+      const clearOfTrain = c.x + CRATE_W / 2 < train.left || c.x - CRATE_W / 2 > train.right || c.y + CRATE_H / 2 < train.top || c.y - CRATE_H / 2 > train.bottom;
       expect(clearOfTrain).toBe(true);
-      expect(c.x - 59).toBeGreaterThan(STACKS.rails.left + 4);
-      expect(c.x + 59).toBeLessThan(STACKS.rails.right - 4);
-      expect(c.y + 28).toBeLessThan(p.y + p.h);
+      expect(c.x - CRATE_W / 2).toBeGreaterThan(STACKS.rails.left + 4);
+      expect(c.x + CRATE_W / 2).toBeLessThan(STACKS.rails.right - 4);
+      expect(c.y + CRATE_H / 2).toBeLessThan(p.y + p.h);
       // The parked gantry trolley (30px tall) sits above every crate, even at the top of a pile.
       const top = (STACKS.shownLevels - 1) * STACKS.lift;
-      expect(c.y - 28 - top).toBeGreaterThan(STACKS.home.y + 15);
-      expect(c.x - 59 - top).toBeGreaterThan(STACKS.rails.left + 4);
+      expect(c.y - CRATE_H / 2 - top).toBeGreaterThan(STACKS.home.y + 15);
+      expect(c.x - CRATE_W / 2 - top).toBeGreaterThan(STACKS.rails.left + 4);
     }
     // ...and short of the rail ends, so the supports show past it.
     expect(STACKS.home.y - 15).toBeGreaterThan(STACKS.rails.top);

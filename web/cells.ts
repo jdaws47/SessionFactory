@@ -39,12 +39,12 @@ export function cellAt(track: Track, s: number): number {
 }
 
 /**
- * Footprints are trimmed a little, as for crates passing close by, then grown by half a cell: crates on cells that
- * don't conflict stay apart even standing up to half a cell closer together than their cells' centres. (Each crate
- * can stand up to half a cell off its own cell's centre, so two can come a whole cell closer, eating into the trim.)
+ * Footprints are grown by half a cell: crates on cells that don't conflict stay apart even standing up to half a
+ * cell closer together than their cells' centres. (Each crate can stand up to half a cell off its own cell's centre,
+ * so two can come a whole cell closer and touch by up to half a cell.)
  */
-export const REACH_X = CRATE_W - 6 + CELL / 2;
-export const REACH_Y = CRATE_H - 6 + CELL / 2;
+export const REACH_X = CRATE_W + CELL / 2;
+export const REACH_Y = CRATE_H + CELL / 2;
 const touch = (a: Point, b: Point) => Math.abs(a.x - b.x) < REACH_X && Math.abs(a.y - b.y) < REACH_Y;
 
 /** For every cell, the cells it conflicts with (itself included). */

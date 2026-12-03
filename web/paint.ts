@@ -8,6 +8,7 @@ import { AREAS, type Area, H, MACHINE_H, MACHINE_W, OPERATOR, type Point, TRAIN_
 import type { Crane } from './crane';
 import { STACKS, TRAIN, WAREHOUSE_X } from './warehouse';
 import { squirclePath } from './shapes';
+import { fillTiles, T, tile, tileAt, TILES } from './sprites';
 
 export const C = {
   floorTop: '#1d1915',
@@ -33,6 +34,34 @@ export const C = {
   plantTip: '#62d1b2',
   rock: '#2c2723',
 };
+
+/** Tiny Factory's own colours: the dark outline every sprite has, and light card stock for tags and plates. */
+export const PIXEL = {
+  outline: '#3a2a35',
+  card: '#ebe3d3',
+  dark: '#2b2230',
+  ink: '#2b2230',
+  inkDim: '#7a6a70',
+  steel: '#8b9bb4',
+  steelLight: '#c0cbdc',
+};
+
+export const TAG_FONT = '700 10px ui-monospace, monospace';
+
+/** A flat pixel plate with the sheet's 2px dark outline. */
+export function pixelPlate(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, fill: string): void {
+  ctx.fillStyle = PIXEL.outline;
+  ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+  ctx.fillStyle = fill;
+  ctx.fillRect(Math.round(x) + 2, Math.round(y) + 2, Math.round(w) - 4, Math.round(h) - 4);
+}
+
+/** A 2px square outline (hover, selection, a crane's grip). */
+export function outline(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, color: string): void {
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2;
+  ctx.strokeRect(Math.round(x) + 1, Math.round(y) + 1, Math.round(w) - 2, Math.round(h) - 2);
+}
 
 /** Squircle radii: crates stay soft; everything else is only gently rounded. */
 export const RADIUS = { crate: 14, small: 4, medium: 7, large: 12 };
@@ -129,150 +158,135 @@ function shownRange(track: Track): [number, number] {
   return [s0, s1];
 }
 
-interface Shown {
-  body: Point[];
-  /** Each section's drawn points and where along the belt they start. */
-  sections: { pts: Point[]; from: number }[];
-  /** One plate length for the whole belt, a whole number of plates long, so plates line up across its sections. */
-  period: number;
+/** A straight run of belt between two corners, as laid out (square corners, the way the tiles go). */
+interface Run {
+  a: Point;
+  /** Unit direction, and quarter turns clockwise from east. */
+  ux: number;
+  uy: number;
+  turn: number;
+  len: number;
+  /** Distance along the laid-out belt where the run starts. */
+  from: number;
+  /** Stretches of the run on one section each: run-local [start, end] and the section's index. */
+  pieces: { start: number; end: number; section: number }[];
 }
 
-const shownCache = new Map<Track, Shown>();
+interface Laid {
+  runs: Run[];
+  /** Inner corners, with the turn of the run leaving them. */
+  corners: { p: Point; turn: number }[];
+}
 
-function shown(track: Track): Shown {
-  let out = shownCache.get(track);
+const laidCache = new Map<Track, Laid>();
+
+/**
+ * A belt laid out in tiles: its corners as laid (before rounding), trimmed where it lies on another belt at a
+ * junction, cut into straight runs, and each run cut where the belt's sections meet.
+ */
+function laid(track: Track): Laid {
+  let out = laidCache.get(track);
   if (out) return out;
+  const corners = track.closed ? [...track.bends, track.bends[0]] : [track.pts[0], ...track.bends, track.pts[track.pts.length - 1]];
   const [s0, s1] = shownRange(track);
-  const body = track.closed ? [...track.pts, track.pts[0]] : track.between(s0, s1);
-  const sections = track.sections().map(([a, b]) => {
-    const from = Math.max(a, s0);
-    const to = Math.min(b, s1);
-    return { pts: to > from ? track.between(from, to) : [], from };
-  });
-  const len = s1 - s0;
-  out = { body, sections, period: len / Math.max(1, Math.round(len / PLATE)) };
-  shownCache.set(track, out);
+  let total = 0;
+  for (let k = 1; k < corners.length; k++) total += Math.hypot(corners[k].x - corners[k - 1].x, corners[k].y - corners[k - 1].y);
+  // Trimmed ends lie on straight legs, where laid-out and rounded distances agree.
+  const cutFrom = track.closed ? 0 : s0;
+  const cutTo = track.closed ? total : total - (track.total - s1);
+  const splitsAt = track.splits.map((s) => track.at(s));
+  const runs: Run[] = [];
+  let from = 0;
+  for (let k = 1; k < corners.length; k++) {
+    const p = corners[k - 1];
+    const q = corners[k];
+    const len = Math.hypot(q.x - p.x, q.y - p.y);
+    const ux = (q.x - p.x) / len;
+    const uy = (q.y - p.y) / len;
+    const start = Math.max(0, cutFrom - from);
+    const end = Math.min(len, cutTo - from);
+    if (end > start) {
+      const a = { x: p.x + ux * start, y: p.y + uy * start };
+      const turn = Math.abs(ux) > 0.5 ? (ux > 0 ? 0 : 2) : uy > 0 ? 1 : 3;
+      // Where the belt's section joints fall on this run.
+      const cuts = splitsAt
+        .map((c) => (c.x - a.x) * ux + (c.y - a.y) * uy)
+        .filter((d, n) => d > 0 && d < end - start && Math.abs((splitsAt[n].x - a.x) * uy - (splitsAt[n].y - a.y) * ux) < 2)
+        .sort((m, n) => m - n);
+      const edges = [0, ...cuts, end - start];
+      const pieces = edges.slice(1).map((e, n) => {
+        const mid = { x: a.x + ux * (edges[n] + e) / 2, y: a.y + uy * (edges[n] + e) / 2 };
+        return { start: edges[n], end: e, section: track.sectionOf(track.project(mid)) };
+      });
+      runs.push({ a, ux, uy, turn, len: end - start, from: from + start, pieces });
+    }
+    from += len;
+  }
+  const inner = track.closed ? corners.slice(0, -1).map((p, k) => ({ p, turn: runs[k]?.turn ?? 0 })) : corners.slice(1, -1).map((p, k) => ({ p, turn: runs[k + 1]?.turn ?? 0 }));
+  out = { runs, corners: inner };
+  laidCache.set(track, out);
   return out;
 }
 
-/** A belt plate and the dark seam after it, in px along the belt. */
-const PLATE = 30;
-const SEAM = 4;
-
-export function strokePoints(ctx: CanvasRenderingContext2D, pts: Point[]): void {
-  ctx.beginPath();
-  pts.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
-  ctx.stroke();
-}
-
 /**
- * Belt body, then plates with seams travelling in the belt's own direction, section by section. A plate's place
- * depends only on how far along the belt it is and how far its section has run, so plates carry on unbroken across
- * sections that have run together (the loop's, which always run), and any mismatch sits under a junction block.
+ * A belt in Tiny Factory conveyor tiles, chevrons pointing the way it runs. Each section's tiles scroll by how far
+ * that section has run; a tile's place depends only on how far along the belt it is, so the loop's sections (which
+ * always run together) scroll as one. Corners get a square turn plate; junction blocks are drawn over the joins.
  */
 export function drawBelt(ctx: CanvasRenderingContext2D, track: Track, travelled: (section: number) => number): void {
-  const { body, sections, period } = shown(track);
-  ctx.save();
-  ctx.lineJoin = 'round';
-  ctx.lineCap = 'butt';
-  ctx.strokeStyle = 'rgba(0,0,0,0.4)';
-  ctx.lineWidth = 32;
-  ctx.translate(0, 3);
-  strokePoints(ctx, body);
-  ctx.restore();
-  ctx.save();
-  ctx.lineJoin = 'round';
-  ctx.lineCap = 'butt';
-  ctx.strokeStyle = C.rail;
-  ctx.lineWidth = 30;
-  strokePoints(ctx, body);
-  ctx.strokeStyle = C.railLight;
-  ctx.lineWidth = 27;
-  strokePoints(ctx, body);
-  ctx.strokeStyle = C.beltSurface;
-  ctx.lineWidth = 22;
-  strokePoints(ctx, body);
-  ctx.strokeStyle = C.section;
-  ctx.lineWidth = 20;
-  ctx.setLineDash([period - SEAM, SEAM]);
-  sections.forEach(({ pts, from }, i) => {
-    if (pts.length < 2) return;
-    ctx.lineDashOffset = (from - travelled(i)) % period;
-    strokePoints(ctx, pts);
-  });
-  ctx.setLineDash([]);
-  ctx.restore();
+  const { runs, corners } = laid(track);
+  const half = T / 2;
+  // Shadow under the whole belt first.
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  for (const r of runs) {
+    const x0 = Math.min(r.a.x, r.a.x + r.ux * r.len) - half;
+    const y0 = Math.min(r.a.y, r.a.y + r.uy * r.len) - half;
+    ctx.fillRect(x0, y0 + 4, Math.abs(r.ux) * r.len + T, Math.abs(r.uy) * r.len + T);
+  }
+  for (const r of runs) {
+    for (const piece of r.pieces) {
+      // Pieces that end at a corner reach across it, so the corner plate has belt under its edges.
+      const start = piece.start - (piece.start === 0 ? half : 0);
+      const end = piece.end + (piece.end >= r.len - 0.01 ? half : 0);
+      const p0 = { x: r.a.x + r.ux * start, y: r.a.y + r.uy * start };
+      const p1 = { x: r.a.x + r.ux * end, y: r.a.y + r.uy * end };
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(Math.min(p0.x, p1.x) - Math.abs(r.uy) * half, Math.min(p0.y, p1.y) - Math.abs(r.ux) * half, Math.abs(p1.x - p0.x) + Math.abs(r.uy) * T, Math.abs(p1.y - p0.y) + Math.abs(r.ux) * T);
+      ctx.clip();
+      const shift = (((travelled(piece.section) - r.from) % T) + T) % T;
+      for (let d = Math.floor(start / T) * T - T + shift; d < end + T; d += T) {
+        tile(ctx, TILES.beltRight.middle, Math.round(r.a.x + r.ux * d - half), Math.round(r.a.y + r.uy * d - half), T, T, r.turn);
+      }
+      ctx.restore();
+    }
+  }
+  for (const c of corners) tileAt(ctx, TILES.beltPiece, c.p.x, c.p.y, T, c.turn);
 }
 
-/** The block where belts meet: a splitter (orange band) or a merger (amber band, two-tone inset). */
+/** The block where belts meet: a steel housing with an orange band for a splitter, amber and blue for a merger. */
 export function junction(ctx: CanvasRenderingContext2D, p: Point, kind: 'splitter' | 'merger'): void {
-  ctx.save();
-  ctx.shadowColor = 'rgba(0,0,0,0.45)';
-  ctx.shadowBlur = 6;
-  ctx.shadowOffsetY = 2;
-  fillSquircle(ctx, p.x - 17, p.y - 17, 34, 34, RADIUS.medium, '#3a3e45');
-  ctx.restore();
-  fillSquircle(ctx, p.x - 17, p.y - 17, 34, 6, RADIUS.small, kind === 'splitter' ? C.orange : C.amber);
-  fillSquircle(ctx, p.x - 9, p.y - 6, 18, 14, RADIUS.small, '#1d1f23');
-  if (kind === 'merger') fillSquircle(ctx, p.x - 9, p.y + 1, 18, 7, RADIUS.small, '#2c3036');
+  const x = Math.round(p.x - 17);
+  const y = Math.round(p.y - 17);
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.fillRect(x + 2, y + 4, 34, 34);
+  pixelPlate(ctx, x, y, 34, 34, PIXEL.steel);
+  ctx.fillStyle = PIXEL.steelLight;
+  ctx.fillRect(x + 2, y + 2, 30, 4);
+  ctx.fillStyle = kind === 'splitter' ? C.orange : C.amber;
+  ctx.fillRect(x + 2, y + 6, 30, 6);
+  pixelPlate(ctx, x + 8, y + 14, 18, 14, kind === 'splitter' ? PIXEL.dark : '#3b5b8c');
 }
 
+/** The operator at their bench: a worker, a long bench with a terminal and a toolbox on it. */
 export function drawOperator(ctx: CanvasRenderingContext2D, t: number): void {
   const { x, y } = OPERATOR;
-  // Workbench beside the operator, light metal so it reads against the floor.
-  const bx = x + 20;
-  const by = y - 10;
-  ctx.save();
-  ctx.shadowColor = 'rgba(0,0,0,0.5)';
-  ctx.shadowBlur = 8;
-  ctx.shadowOffsetY = 3;
-  fillSquircle(ctx, bx, by, 78, 32, RADIUS.small, '#8b939e');
-  ctx.restore();
-  fillSquircle(ctx, bx, by, 78, 4, 2, C.orange);
-  // Retro beige CRT monitor standing on the bench.
-  const beige = '#d9cfb4';
-  ctx.save();
-  ctx.shadowColor = 'rgba(0,0,0,0.45)';
-  ctx.shadowBlur = 6;
-  ctx.shadowOffsetY = 3;
-  fillSquircle(ctx, bx + 8, by - 16, 38, 32, 5, beige);
-  ctx.restore();
-  fillSquircle(ctx, bx + 8, by + 11, 38, 5, 2, '#b9ad8f');
-  fillSquircle(ctx, bx + 12, by - 12, 30, 21, 5, '#0b120d');
-  ctx.fillStyle = '#4ade80';
-  for (const [w, row] of [[18, 0], [12, 1], [20, 2]] as const) ctx.fillRect(bx + 16, by - 8 + row * 5, w, 2);
-  if (Math.floor(t / 530) % 2 === 0) ctx.fillRect(bx + 16, by + 6, 3, 2);
-  // Coffee mug: white with an orange band, coffee inside, a handle, and a little steam.
-  const mx = bx + 62;
-  const my = by + 16;
-  fillSquircle(ctx, mx + 7, my - 3, 6, 6, 2, '#e7e5e4');
-  fillSquircle(ctx, mx - 7, my - 7, 14, 14, 5, '#f5f5f4');
-  fillSquircle(ctx, mx - 7, my - 1, 14, 4, 1.5, C.orange);
-  fillSquircle(ctx, mx - 4.5, my - 4.5, 9, 6, 3, '#5b3418');
-  for (let k = 0; k < 2; k++) {
-    const phase = (t / 2600 + k / 2) % 1;
-    const size = 4 + phase * 5;
-    squirclePath(ctx, mx - size / 2 + Math.sin(phase * 6 + k) * 2, my - 10 - phase * 16, size, size, size * 0.4);
-    ctx.fillStyle = `rgba(230,230,230,${0.35 * (1 - phase)})`;
-    ctx.fill();
-  }
-  fillSquircle(ctx, x - 12, y - 10, 24, 26, RADIUS.medium, '#2563eb');
-  fillSquircle(ctx, x - 9, y - 26, 18, 18, RADIUS.medium, '#f1c27d');
-  // Hard hat: a domed shell (curved crown, flat base) over the head, a centre ridge, and a slim brim.
-  const brimY = y - 20;
-  ctx.beginPath();
-  ctx.moveTo(x - 11, brimY);
-  ctx.bezierCurveTo(x - 11, brimY - 17, x + 11, brimY - 17, x + 11, brimY);
-  ctx.closePath();
-  ctx.fillStyle = '#f59e0b';
-  ctx.fill();
-  ctx.beginPath();
-  ctx.moveTo(x - 2, brimY);
-  ctx.bezierCurveTo(x - 2, brimY - 13, x + 2, brimY - 13, x + 2, brimY);
-  ctx.closePath();
-  ctx.fillStyle = '#fbbf24';
-  ctx.fill();
-  fillSquircle(ctx, x - 13, brimY - 1, 26, 3, 1.5, '#d97706');
+  const bx = Math.round(x + 22);
+  const by = Math.round(y - 20);
+  for (let k = 0; k < 3; k++) tile(ctx, TILES.bench[k], bx + k * T, by);
+  tile(ctx, Math.floor(t / 700) % 2 ? TILES.machine.blue[1] : TILES.machine.blue[0], bx + 4, by - 18);
+  tile(ctx, TILES.toolbox, bx + 2 * T - 2, by - 14);
+  tileAt(ctx, TILES.worker, x, y - 4);
 }
 
 export const TOP_ROW_Y = 148;
@@ -296,29 +310,35 @@ export function jamColors(crate: CrateView | undefined): { fill: string; glow: s
     : { fill: C.alert, glow: 'rgba(239,68,68,0.5)', cog: '#f87171', ink: '#fff' };
 }
 
-/** Machine housing behind the crate: snug around it, with stack, lamp and status band. */
-export function machineBack(ctx: CanvasRenderingContext2D, pos: Point, t: number, index: number, crate: CrateView | undefined): void {
+const SCREENS: Record<'red' | 'yellow' | 'green' | 'blue', readonly number[]> = TILES.machine;
+
+/** The machine's screen: green and flickering while Claude works, red (blocked) or yellow (awaiting you) when jammed. */
+function screenTile(crate: CrateView | undefined, t: number): number {
   const mode = modeOf(crate);
-  const jam = jamColors(crate);
-  const x = pos.x - MACHINE_W / 2;
-  const y = pos.y - MACHINE_H / 2;
-  ctx.save();
-  ctx.shadowColor = mode === 'jammed' ? jam.glow : mode === 'working' ? 'rgba(246,181,69,0.35)' : 'rgba(0,0,0,0.5)';
-  ctx.shadowBlur = mode === 'idle' ? 10 : 20;
-  ctx.shadowOffsetY = mode === 'idle' ? 4 : 0;
-  const body = ctx.createLinearGradient(0, y, 0, y + MACHINE_H);
-  body.addColorStop(0, C.machineTop);
-  body.addColorStop(1, C.machineBottom);
-  fillSquircle(ctx, x, y, MACHINE_W, MACHINE_H, RADIUS.large, body);
-  ctx.restore();
-  ctx.save();
-  squirclePath(ctx, x, y, MACHINE_W, MACHINE_H, RADIUS.large);
-  ctx.clip();
-  ctx.fillStyle = mode === 'jammed' ? jam.fill : mode === 'working' ? C.orange : '#6b6258';
-  ctx.fillRect(x, y, MACHINE_W, 7);
-  ctx.restore();
-  fillSquircle(ctx, x + MACHINE_W - 24, y - 12, 13, 16, RADIUS.small, '#4a4e55');
-  fillSquircle(ctx, x + 6, y + 11, 7, 7, 2, mode === 'jammed' ? jam.fill : mode === 'working' ? '#4ade80' : '#3b3f45');
+  const frames = mode === 'working' ? SCREENS.green : mode === 'jammed' ? (awaitingReply(crate) ? SCREENS.yellow : SCREENS.red) : SCREENS.blue;
+  if (mode === 'idle') return frames[0];
+  if (mode === 'jammed') return frames[Math.floor(t / 500) % 2 ? 0 : 2];
+  return frames[Math.floor(t / 260) % 3];
+}
+
+/** Machine housing behind the crate: a pit the crate sits in, its screen on the left and a smokestack. */
+export function machineBack(ctx: CanvasRenderingContext2D, pos: Point, t: number, _index: number, crate: CrateView | undefined): void {
+  const mode = modeOf(crate);
+  const x = Math.round(pos.x - MACHINE_W / 2);
+  const y = Math.round(pos.y - MACHINE_H / 2);
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.fillRect(x + 3, y + 6, MACHINE_W, MACHINE_H);
+  pixelPlate(ctx, x, y, MACHINE_W, MACHINE_H, PIXEL.steel);
+  ctx.fillStyle = mode === 'jammed' ? jamColors(crate).fill : mode === 'working' ? C.orange : '#7d7a8a';
+  ctx.fillRect(x + 2, y + 2, MACHINE_W - 4, 4);
+  const px = Math.round(pos.x - T);
+  const py = Math.round(pos.y - T);
+  tile(ctx, TILES.pit[0], px, py);
+  tile(ctx, TILES.pit[1], px + T, py);
+  tile(ctx, TILES.pit[2], px, py + T);
+  tile(ctx, TILES.pit[3], px + T, py + T);
+  tile(ctx, screenTile(crate, t), x + 2, Math.round(pos.y - T / 2));
+  tile(ctx, TILES.pipeTop, x + MACHINE_W - T - 2, y - 20);
 }
 
 /**
@@ -333,220 +353,93 @@ export function strain(t: number, offset: number): number {
 }
 
 /**
- * Cogs overlap the crate's sides: turning while Claude works, straining against a jam while it waits on you.
- * A jammed machine gets a big alert badge. Signs sit on the side away from the bus.
+ * The cog on the machine's right ticks round while Claude works and jerks against a jam while it's blocked on you.
+ * A jammed machine gets a siren and an alert plate. Signs sit on the side away from the bus.
  */
 export function machineFront(ctx: CanvasRenderingContext2D, pos: Point, t: number, crate: CrateView | undefined): void {
   const mode = modeOf(crate);
   const jam = jamColors(crate);
-  const color = mode === 'working' ? C.amber : mode === 'jammed' ? jam.cog : '#5b5f66';
   const awaiting = awaitingReply(crate);
-  const spin = mode === 'working' ? t / 750 : mode === 'jammed' && !awaiting ? strain(t, pos.x) : 0;
-  cog(ctx, pos.x - MACHINE_W / 2 + 10, pos.y + 6, 22, spin, color);
-  cog(ctx, pos.x + MACHINE_W / 2 - 10, pos.y + 6, 22, -spin, color);
+  const turn = mode === 'working' ? Math.floor(t / 180) % 4 : mode === 'jammed' && !awaiting && strain(t, pos.x) > 0.1 ? 1 : 0;
+  tile(ctx, TILES.cog, Math.round(pos.x + MACHINE_W / 2 - T - 2), Math.round(pos.y - T / 2), T, T, turn);
   if (!crate) return;
 
   const topRow = pos.y < TOP_ROW_Y + 1;
   if (mode === 'jammed') {
-    const by = topRow ? pos.y - MACHINE_H / 2 - 22 : pos.y + MACHINE_H / 2 - 14;
-    ctx.save();
-    ctx.shadowColor = jam.fill;
-    ctx.shadowBlur = 16;
-    fillSquircle(ctx, pos.x - 18, by, 36, 36, RADIUS.medium, jam.fill);
-    ctx.restore();
+    const by = topRow ? pos.y - MACHINE_H / 2 - 26 : pos.y + MACHINE_H / 2 - 6;
+    if (!awaiting && Math.floor(t / 400) % 2 === 0) tileAt(ctx, TILES.siren, pos.x - 26, by + 12);
+    pixelPlate(ctx, pos.x - 12, by, 24, 26, jam.fill);
     ctx.fillStyle = jam.ink;
-    ctx.font = '900 24px system-ui, sans-serif';
+    ctx.font = '900 18px ui-monospace, monospace';
     ctx.textAlign = 'center';
-    ctx.fillText('!', pos.x, by + 27);
+    ctx.fillText('!', pos.x, by + 19);
+    return;
   }
-
-  if (mode === 'jammed') return;
   const sign = crate.waitingOn ? `⏳ ${crate.waitingOn}` : crate.lastTool;
   if (!sign) return;
-  ctx.font = '700 10px ui-monospace, monospace';
+  ctx.font = TAG_FONT;
   const label = short(sign, 22);
-  const tw = ctx.measureText(label).width + 14;
-  const sx = pos.x - tw / 2;
-  const sy = topRow ? pos.y - MACHINE_H / 2 - 20 : pos.y + MACHINE_H / 2 + 4;
-  fillSquircle(ctx, sx, sy, tw, 16, RADIUS.small, '#121315');
+  const tw = Math.ceil(ctx.measureText(label).width) + 12;
+  const sx = Math.round(pos.x - tw / 2);
+  const sy = topRow ? pos.y - MACHINE_H / 2 - 18 : pos.y + MACHINE_H / 2 + 4;
+  pixelPlate(ctx, sx, sy, tw, 15, PIXEL.dark);
   ctx.fillStyle = crate.waitingOn ? '#93c5fd' : C.amber;
   ctx.textAlign = 'center';
-  ctx.fillText(label, sx + tw / 2, sy + 12);
+  ctx.fillText(label, sx + tw / 2, sy + 11);
 }
 
-/** A squircle cog: rounded-square body with four teeth. */
-export function cog(ctx: CanvasRenderingContext2D, cx: number, cy: number, size: number, angle: number, color: string): void {
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.rotate(angle);
-  ctx.fillStyle = color;
-  const tooth = size * 0.3;
-  for (let k = 0; k < 4; k++) {
-    ctx.rotate(Math.PI / 2);
-    squirclePath(ctx, -tooth / 2, -size / 2 - tooth * 0.5, tooth, tooth, 1.5);
-    ctx.fill();
+/** Dark ground, tiled, with a few rocky tiles scattered over it (the same ones on every load). */
+function ground(g: CanvasRenderingContext2D, x: number, w: number, seed: number): void {
+  const rnd = seeded(seed);
+  const rocky = [32];
+  fillTiles(g, TILES.ground, x, 0, w, H);
+  for (let r = 0; r * T < H; r++) {
+    for (let c = Math.floor(x / T); c * T < x + w; c++) if (rnd() < 0.08) tile(g, rocky[Math.floor(rnd() * rocky.length)], c * T, r * T);
   }
-  squirclePath(ctx, -size / 2, -size / 2, size, size, RADIUS.medium);
-  ctx.fill();
-  squirclePath(ctx, -size * 0.17, -size * 0.17, size * 0.34, size * 0.34, 2);
-  ctx.fillStyle = '#2a2d33';
-  ctx.fill();
-  ctx.restore();
 }
 
 export function paintScenery(g: CanvasRenderingContext2D): void {
-  const floor = g.createLinearGradient(0, 0, 0, H);
-  floor.addColorStop(0, C.floorTop);
-  floor.addColorStop(1, C.floorBottom);
-  g.fillStyle = floor;
-  g.fillRect(0, 0, W, H);
-
-  const rnd = seeded(7);
-  for (let i = 0; i < 900; i++) {
-    g.fillStyle = `rgba(255,240,220,${rnd() * 0.035})`;
-    g.fillRect(rnd() * W, rnd() * H, 2, 2);
-  }
-
-  const areas = Object.values(AREAS);
-  const offBelts = (p: Point) =>
-    ALL_TRACKS.every((t) => {
-      const q = t.at(t.project(p));
-      return Math.hypot(q.x - p.x, q.y - p.y) > 22;
-    });
-  // Plants root this far from any platform; deeper below one, since fronds grow upward into it.
-  const SIDE = 12;
-  const BELOW = 24;
-  const nearPlatform = (p: Point) => areas.some((a) => p.x > a.x - SIDE && p.x < a.x + a.w + SIDE && p.y > a.y - SIDE && p.y < a.y + a.h + BELOW);
-  const clear = (p: Point) => p.y > 8 && !nearPlatform(p) && offBelts(p);
-  const plants: Point[] = [];
-  for (let i = 0; i < 2400; i++) {
-    const p = { x: rnd() * W, y: rnd() * H };
-    const plantNext = rnd() < 0.55;
-    if (!clear(p)) continue;
-    if (plantNext) {
-      plants.push(p);
-      continue;
-    }
-    const w = 5 + rnd() * 9;
-    const h = 4 + rnd() * 5;
-    squirclePath(g, p.x - w / 2, p.y - h / 2, w, h, Math.min(w, h) * 0.3);
-    g.fillStyle = C.rock;
-    g.fill();
-  }
-
-  // Ground level first (rocks, platforms), then plants, which stand taller than the platforms they overhang.
-  // Belts are drawn later, above everything here.
+  ground(g, 0, W, 7);
   for (const [key, a] of Object.entries(AREAS) as [Area, (typeof AREAS)[Area]][]) foundation(g, key, a);
-  const plantRnd = seeded(11);
-  for (const p of plants) plant(g, p.x, p.y, plantRnd);
-
 }
 
 /** The warehouse page: ground with rocks and plants, and a walled building with a doorway for the rail. */
 export function paintWarehouse(g: CanvasRenderingContext2D): void {
-  const floor = g.createLinearGradient(0, 0, 0, H);
-  floor.addColorStop(0, C.floorTop);
-  floor.addColorStop(1, C.floorBottom);
-  g.fillStyle = floor;
-  g.fillRect(WAREHOUSE_X, 0, W, H);
-  const rnd = seeded(23);
-  for (let i = 0; i < 900; i++) {
-    g.fillStyle = `rgba(255,240,220,${rnd() * 0.035})`;
-    g.fillRect(WAREHOUSE_X + rnd() * W, rnd() * H, 2, 2);
-  }
-
+  ground(g, WAREHOUSE_X, W, 23);
   const p = STACKS.platform;
   const WALL = 14;
   const outer = { x: p.x - WALL, y: p.y - WALL, w: p.w + WALL * 2, h: p.h + WALL * 2 };
-  // Ground cover outside the building, kept off the rail.
-  const plants: Point[] = [];
-  for (let i = 0; i < 1400; i++) {
-    const q = { x: WAREHOUSE_X + rnd() * W, y: rnd() * H };
-    const isPlant = rnd() < 0.55;
-    const nearBuilding = q.x > outer.x - 12 && q.x < outer.x + outer.w + 12 && q.y > outer.y - 12 && q.y < outer.y + outer.h + 24;
-    const onRail = q.y > TRAIN_Y - 10 && q.y < TRAIN_Y + 54;
-    if (nearBuilding || onRail || q.y < 8) continue;
-    if (isPlant) plants.push(q);
-    else {
-      const w = 5 + rnd() * 9;
-      const h = 4 + rnd() * 5;
-      squirclePath(g, q.x - w / 2, q.y - h / 2, w, h, Math.min(w, h) * 0.3);
-      g.fillStyle = C.rock;
-      g.fill();
-    }
-  }
 
-  // Walls: a thick steel band around the floor, with a lighter cap, pillars, and a doorway for the rail.
-  g.save();
-  g.shadowColor = 'rgba(0,0,0,0.6)';
-  g.shadowBlur = 24;
-  g.shadowOffsetY = 10;
-  fillSquircle(g, outer.x, outer.y, outer.w, outer.h, RADIUS.large + 4, '#33373d');
-  g.restore();
+  // Walls: a band of steel wall tiles round the floor, with a doorway for the rail.
+  g.fillStyle = 'rgba(0,0,0,0.45)';
+  g.fillRect(outer.x + 6, outer.y + 10, outer.w, outer.h);
+  fillTiles(g, TILES.wall[3], outer.x, outer.y, outer.w, outer.h);
   foundation(g, 'warehouse', { ...p, title: 'WAREHOUSE', subtitle: '' });
-  g.strokeStyle = '#5a606a';
-  g.lineWidth = 2;
-  squirclePath(g, outer.x + 1, outer.y + 1, outer.w - 2, outer.h - 2, RADIUS.large + 3);
-  g.stroke();
   const door = { y: TRAIN_Y - 6, h: 52 };
-  g.fillStyle = C.floorBottom;
-  g.fillRect(outer.x - 1, door.y, WALL + 3, door.h);
-  fillSquircle(g, outer.x - 4, door.y - 8, WALL + 8, 8, 2, C.orange);
-  fillSquircle(g, outer.x - 4, door.y + door.h, WALL + 8, 8, 2, C.orange);
-  const pillar = (x: number, y: number) => {
-    fillSquircle(g, x - 11, y - 11, 22, 22, 4, '#4a4f57');
-    fillSquircle(g, x - 11, y - 11, 22, 5, 2, C.orange);
-  };
-  const half = WALL / 2;
-  for (let x = outer.x + half; x <= outer.x + outer.w - half + 1; x += (outer.w - WALL) / 6) {
-    pillar(x, outer.y + half);
-    pillar(x, outer.y + outer.h - half);
-  }
-  for (let y = outer.y + half; y <= outer.y + outer.h - half + 1; y += (outer.h - WALL) / 4) {
-    pillar(outer.x + outer.w - half, y);
-    if (y < door.y - 12 || y > door.y + door.h + 12) pillar(outer.x + half, y);
-  }
-
-  const plantRnd = seeded(29);
-  for (const q of plants) plant(g, q.x, q.y, plantRnd);
+  fillTiles(g, TILES.ground, outer.x - 1, door.y, WALL + 3, door.h);
+  pixelPlate(g, outer.x - 4, door.y - 8, WALL + 8, 8, C.orange);
+  pixelPlate(g, outer.x - 4, door.y + door.h, WALL + 8, 8, C.orange);
   paintRail(g);
 }
 
-/** Rail from the freight station across into the warehouse, drawn over both floors. */
+/** Rail from the freight station across into the warehouse, drawn over both floors: ballast, sleepers, two rails. */
 export function paintRail(g: CanvasRenderingContext2D): void {
   const from = AREAS.freight.x + 10;
   // Ends just past the far engine when the train is at the warehouse.
   const to = TRAIN.warehouseX + 100;
-  // Ballast bed under the track so it reads against both floors.
-  g.save();
-  g.shadowColor = 'rgba(0,0,0,0.45)';
-  g.shadowBlur = 6;
-  g.shadowOffsetY = 2;
-  fillSquircle(g, from - 8, TRAIN_Y + 4, to - from + 16, 36, 6, '#2e2a26');
-  g.restore();
-  const rnd = seeded(31);
-  for (let i = 0; i < (to - from) * 0.6; i++) {
-    g.fillStyle = `rgba(200,190,175,${0.05 + rnd() * 0.08})`;
-    g.fillRect(from + rnd() * (to - from), TRAIN_Y + 7 + rnd() * 30, 2, 2);
+  g.fillStyle = PIXEL.outline;
+  g.fillRect(from - 8, TRAIN_Y + 4, to - from + 16, 36);
+  g.fillStyle = '#4a3b3f';
+  g.fillRect(from - 6, TRAIN_Y + 6, to - from + 12, 32);
+  g.fillStyle = '#6b4f3a';
+  for (let x = from + 4; x < to; x += 14) g.fillRect(x, TRAIN_Y + 9, 6, 26);
+  for (const ry of [TRAIN_Y + 13, TRAIN_Y + 27]) {
+    g.fillStyle = PIXEL.outline;
+    g.fillRect(from, ry - 1, to - from, 6);
+    g.fillStyle = PIXEL.steelLight;
+    g.fillRect(from, ry, to - from, 3);
   }
-  g.strokeStyle = 'rgba(255,255,255,0.06)';
-  g.lineWidth = 1;
-  squirclePath(g, from - 8, TRAIN_Y + 4, to - from + 16, 36, 6);
-  g.stroke();
-  g.fillStyle = '#3d3226';
-  for (let x = from + 6; x < to; x += 13) {
-    squirclePath(g, x - 2.5, TRAIN_Y + 10, 5, 20, 1.5);
-    g.fill();
-  }
-  g.strokeStyle = '#8a8f96';
-  g.lineWidth = 3;
-  for (const ry of [TRAIN_Y + 14, TRAIN_Y + 26]) {
-    g.beginPath();
-    g.moveTo(from, ry);
-    g.lineTo(to, ry);
-    g.stroke();
-  }
-  fillSquircle(g, to - 6, TRAIN_Y + 6, 12, 28, 3, '#b45f13');
+  pixelPlate(g, to - 8, TRAIN_Y + 6, 14, 32, C.orange);
 }
 
 export function plant(g: CanvasRenderingContext2D, x: number, y: number, rnd: () => number): void {
@@ -574,82 +467,71 @@ export function plant(g: CanvasRenderingContext2D, x: number, y: number, rnd: ()
 /** Title plates sit clear of the belts that enter each foundation. */
 export const TITLE_INSET: Partial<Record<Area | 'warehouse', number>> = { dock: 52 };
 
+const FLOORS: Record<Area | 'warehouse', number> = { intake: TILES.sandChecker, working: TILES.sand, storage: TILES.sandChecker, dock: TILES.sand, freight: TILES.sandStripes, warehouse: TILES.sand };
+
+/** A room: sand floor tiles, a steel rim, and a wall along the top with the room's name plate on it. */
 export function foundation(g: CanvasRenderingContext2D, key: Area | 'warehouse', a: (typeof AREAS)[Area]): void {
+  g.fillStyle = 'rgba(0,0,0,0.4)';
+  g.fillRect(a.x + 4, a.y + 6, a.w, a.h);
+  fillTiles(g, FLOORS[key], a.x, a.y, a.w, a.h);
+  // The wall along the top: plain steel panels, every third one banded.
   g.save();
-  g.shadowColor = 'rgba(0,0,0,0.6)';
-  g.shadowBlur = 22;
-  g.shadowOffsetY = 8;
-  fillSquircle(g, a.x, a.y, a.w, a.h, RADIUS.large, C.concrete);
-  g.restore();
-
-  g.save();
-  squirclePath(g, a.x, a.y, a.w, a.h, RADIUS.large);
+  g.beginPath();
+  g.rect(a.x, a.y, a.w, a.h);
   g.clip();
-  g.strokeStyle = C.concreteSeam;
-  g.lineWidth = 2;
-  for (let x = a.x + 40; x < a.x + a.w; x += 40) {
-    g.beginPath();
-    g.moveTo(x, a.y);
-    g.lineTo(x, a.y + a.h);
-    g.stroke();
-  }
-  for (let y = a.y + 40; y < a.y + a.h; y += 40) {
-    g.beginPath();
-    g.moveTo(a.x, y);
-    g.lineTo(a.x + a.w, y);
-    g.stroke();
-  }
-  const sheen = g.createLinearGradient(a.x, a.y, a.x, a.y + a.h);
-  sheen.addColorStop(0, 'rgba(255,255,255,0.05)');
-  sheen.addColorStop(1, 'rgba(0,0,0,0.12)');
-  g.fillStyle = sheen;
-  g.fillRect(a.x, a.y, a.w, a.h);
+  for (let x = a.x, k = 0; x < a.x + a.w; x += T, k++) tile(g, k % 3 === 1 ? TILES.wall[2] : TILES.wall[3], x, a.y);
   g.restore();
+  // Rim: dark outline, light steel, darker steel inside.
+  g.strokeStyle = PIXEL.outline;
+  g.lineWidth = 2;
+  g.strokeRect(a.x - 5, a.y - 5, a.w + 10, a.h + 10);
+  g.strokeStyle = PIXEL.steelLight;
+  g.lineWidth = 4;
+  g.strokeRect(a.x - 2, a.y - 2, a.w + 4, a.h + 4);
+  g.strokeStyle = PIXEL.outline;
+  g.lineWidth = 2;
+  g.strokeRect(a.x + 1, a.y + 1, a.w - 2, a.h - 2);
 
-  g.strokeStyle = C.concreteEdge;
-  g.lineWidth = 3;
-  squirclePath(g, a.x + 1.5, a.y + 1.5, a.w - 3, a.h - 3, RADIUS.large - 1);
-  g.stroke();
-
-  g.font = '800 13px system-ui, sans-serif';
-  const tw = g.measureText(a.title).width;
+  g.font = '800 12px ui-monospace, monospace';
+  const tw = Math.ceil(g.measureText(a.title).width);
   // Narrow platforms with belt legs at both sides (intake, freight) centre their title between them.
   const centred = a.w < 250 || key === 'freight';
-  const left = centred ? a.x + (a.w - tw - 20) / 2 : a.x + (TITLE_INSET[key] ?? 16);
-  fillSquircle(g, left, a.y + 12, tw + 20, 24, RADIUS.small, C.orange);
-  g.fillStyle = '#1a1208';
+  const left = Math.round(centred ? a.x + (a.w - tw - 20) / 2 : a.x + (TITLE_INSET[key] ?? 16));
+  pixelPlate(g, left, a.y + 7, tw + 20, 20, C.orange);
+  g.fillStyle = PIXEL.dark;
   g.textAlign = 'left';
-  g.fillText(a.title, left + 10, a.y + 29);
-  if (a.w > 300 && a.subtitle) {
-    g.fillStyle = C.dim;
-    g.font = '12px system-ui, sans-serif';
-    g.fillText(a.subtitle, left + tw + 30, a.y + 29);
-  }
+  g.fillText(a.title, left + 10, a.y + 21);
 }
 
-/** Overhead bridge crane: rails, a bridge at the trolley's row, and the magnetic lifter on the trolley. */
+/** Overhead bridge crane: rails down both sides, a pipe bridge at the trolley's row, and the claw on the trolley. */
 export function drawCrane(ctx: CanvasRenderingContext2D, crane: Crane, r: { left: number; right: number; top: number; bottom: number }): void {
-  for (const x of [r.left, r.right]) fillSquircle(ctx, x - 4, r.top - 6, 8, r.bottom - r.top + 12, 2, '#5b5f66');
-  const by = crane.pos.y;
-  ctx.save();
-  ctx.shadowColor = 'rgba(0,0,0,0.45)';
-  ctx.shadowBlur = 8;
-  ctx.shadowOffsetY = 6;
-  fillSquircle(ctx, r.left - 8, by - 6, r.right - r.left + 16, 12, RADIUS.small, C.orangeDark);
-  ctx.restore();
-  fillSquircle(ctx, r.left - 8, by - 6, r.right - r.left + 16, 4, 2, C.orange);
-  const tx = crane.pos.x;
-  const ty = crane.pos.y;
-  // Magnetic lifter: a plate under the trolley that glows as it engages.
-  const charge = crane.grip;
-  if (charge > 0) {
+  for (const x of [r.left, r.right]) {
     ctx.save();
-    ctx.shadowColor = '#60a5fa';
-    ctx.shadowBlur = 18 * charge;
-    fillSquircle(ctx, tx - 26, ty - 18, 52, 36, RADIUS.medium, `rgba(96,165,250,${0.25 * charge})`);
+    ctx.beginPath();
+    ctx.rect(x - T / 2, r.top - 6, T, r.bottom - r.top + 12);
+    ctx.clip();
+    for (let y = r.top - 6; y < r.bottom + 6; y += T) tile(ctx, TILES.rail, Math.round(x - T / 2), Math.round(y));
     ctx.restore();
   }
-  fillSquircle(ctx, tx - 22, ty - 15, 44, 30, RADIUS.medium, '#2a2d33');
-  fillSquircle(ctx, tx - 16, ty - 10, 32, 20, RADIUS.small, charge > 0 ? `rgba(147,197,253,${0.35 + 0.5 * charge})` : '#3f444c');
-  fillSquircle(ctx, tx - 22, ty - 15, 44, 4, 2, crane.busy ? '#4ade80' : '#57534e');
+  const by = Math.round(crane.pos.y);
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.fillRect(r.left - 12, by - 6, r.right - r.left + 24, 18);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(r.left - 16, by - T / 2, r.right - r.left + 32, T);
+  ctx.clip();
+  for (let x = r.left - 16, k = 0; x < r.right + 16; x += T, k++) tile(ctx, TILES.pipeH[1], Math.round(x), by - T / 2);
+  ctx.restore();
+  tileAt(ctx, TILES.pipeClampH, r.left, by);
+  tileAt(ctx, TILES.pipeClampH, r.right, by);
+  const tx = crane.pos.x;
+  const ty = crane.pos.y;
+  // The claw: closed round a crate it holds (or is gripping), with a blue light while it grips.
+  if (crane.grip > 0) {
+    ctx.fillStyle = `rgba(147,197,253,${0.35 * crane.grip})`;
+    ctx.fillRect(Math.round(tx - 22), Math.round(ty - 22), 44, 44);
+  }
+  tileAt(ctx, TILES.claw, tx, ty, crane.grip > 0.5 ? T - 4 : T);
+  ctx.fillStyle = crane.busy ? '#4ade80' : '#57534e';
+  ctx.fillRect(Math.round(tx - 3), Math.round(ty - T / 2 - 4), 6, 4);
 }

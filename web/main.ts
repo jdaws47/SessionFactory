@@ -4,6 +4,7 @@ import { subscribe } from './api';
 import { AREAS, H, HOPPER, inRect, type Point, W } from './layout';
 import { CatchUp } from './catchup';
 import { Scene } from './scene';
+import { loadSprites } from './sprites';
 import { Ui } from './ui';
 
 const canvas = document.getElementById('floor') as HTMLCanvasElement;
@@ -100,4 +101,9 @@ ui.onSearch = (q) => (scene.highlight = q);
 
 window.addEventListener('resize', resize);
 resize();
-requestAnimationFrame(frame);
+// The tile sheet is tiny; the floor starts once it is in.
+void loadSprites((src) => {
+  const img = new Image();
+  img.src = src.href;
+  return img.decode().then(() => img);
+}).finally(() => requestAnimationFrame(frame));

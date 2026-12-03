@@ -5,8 +5,7 @@ import { CRATE_H, CRATE_W } from '../web/layout';
 
 describe('belt interlocking', () => {
   it('cells that do not conflict never hold crates that touch, with them up to half a cell further together', () => {
-    // Crates passing close by are let off 3px a side, as the footprint trims them.
-    const touch = (dx: number, dy: number) => Math.abs(dx) < CRATE_W - 6 && Math.abs(dy) < CRATE_H - 6;
+    const touch = (dx: number, dy: number) => Math.abs(dx) < CRATE_W && Math.abs(dy) < CRATE_H;
     const slack = [-CELL / 4, 0, CELL / 4];
     const conflicts = CONFLICTS.map((l) => new Set(l));
     for (let a = 0; a < CELLS.length; a++) {

@@ -5,8 +5,8 @@ import { Crane } from './crane';
 import { CELL, cellNear, CELLS, CONFLICTS, REACH_X, REACH_Y, routeCells, SAFE } from './cells';
 import { Smoke } from './smoke';
 import { STACKS, Stacks, stackSpot, Train, TRAIN, WAREHOUSE_X, WORLD_W } from './warehouse';
-import { squircleAt, squirclePath } from './shapes';
-import { awaitingReply, C, crateColor, drawBelt, drawCrane, drawOperator, fillSquircle, junction, machineBack, machineFront, minutes, paintScenery, paintWarehouse, RADIUS, sectionKey, wrap } from './paint';
+import { awaitingReply, C, crateColor, TOP_ROW_Y, drawBelt, drawCrane, drawOperator, fillSquircle, junction, machineBack, machineFront, minutes, outline, paintScenery, paintWarehouse, PIXEL, pixelPlate, RADIUS, sectionKey, short, TAG_FONT } from './paint';
+import { T, tile, TILES } from './sprites';
 
 /**
  * A crate's lifecycle. 'floor': on the factory floor. 'toFreight': archived and on its way to the train (belts, freight
@@ -863,7 +863,12 @@ export class Scene {
     const dt = this.lastDraw ? Math.min(0.1, (t - this.lastDraw) / 1000) : 0;
     this.lastDraw = t;
     this.smoke.update(dt);
-    this.smoke.draw(ctx, (x, y, size) => squirclePath(ctx, x, y, size, size, size * 0.3));
+    this.smoke.draw(ctx, (x, y, size) => {
+      // Pixel puffs: squares on the 2px grid.
+      const q = Math.max(2, Math.round(size / 2) * 2);
+      ctx.beginPath();
+      ctx.rect(Math.round(x / 2) * 2, Math.round(y / 2) * 2, q, q);
+    });
     drawCrane(ctx, this.cranes.storage, YARD.rails);
     drawCrane(ctx, this.cranes.freight, FREIGHT.rails);
     drawCrane(ctx, this.gantry, STACKS.rails);
@@ -885,15 +890,15 @@ export class Scene {
     ];
     if (!tags.length) return;
     const a = AREAS.working;
-    ctx.font = '800 13px system-ui, sans-serif';
-    let left = a.x + 16 + ctx.measureText(a.title).width + 30;
-    ctx.font = '800 11px system-ui, sans-serif';
+    ctx.font = '800 12px ui-monospace, monospace';
+    let left = a.x + 16 + ctx.measureText(a.title).width + 34;
+    ctx.font = TAG_FONT;
     ctx.textAlign = 'left';
     for (const tag of tags) {
-      const w = ctx.measureText(tag.label).width + 16;
-      fillSquircle(ctx, left, a.y + 13, w, 22, RADIUS.small, tag.fill);
+      const w = Math.ceil(ctx.measureText(tag.label).width) + 16;
+      pixelPlate(ctx, left, a.y + 7, w, 20, tag.fill);
       ctx.fillStyle = tag.ink;
-      ctx.fillText(tag.label, left + 8, a.y + 28);
+      ctx.fillText(tag.label, left + 8, a.y + 21);
       left += w + 8;
     }
   }
@@ -925,72 +930,65 @@ export class Scene {
     ctx.restore();
   }
 
+  /** The hopper: a pit with a steel lip that new crates drop out of onto the intake belt. */
   private drawHopper(ctx: CanvasRenderingContext2D, clickable: boolean): void {
     const { x, y, w, h } = HOPPER;
-    const cx = x + w / 2;
-    ctx.save();
-    ctx.shadowColor = 'rgba(0,0,0,0.5)';
-    ctx.shadowBlur = 12;
-    ctx.shadowOffsetY = 5;
-    ctx.beginPath();
-    ctx.moveTo(x, y + 5);
-    ctx.bezierCurveTo(x, y + 1, x + 1, y, x + 5, y);
-    ctx.lineTo(x + w - 5, y);
-    ctx.bezierCurveTo(x + w - 1, y, x + w, y + 1, x + w, y + 5);
-    ctx.bezierCurveTo(x + w, y + h * 0.55, cx + 34, y + h * 0.6, cx + 32, y + h);
-    ctx.lineTo(cx - 32, y + h);
-    ctx.bezierCurveTo(cx - 34, y + h * 0.6, x, y + h * 0.55, x, y + 5);
-    const grad = ctx.createLinearGradient(0, y, 0, y + h);
-    grad.addColorStop(0, C.machineTop);
-    grad.addColorStop(1, C.machineBottom);
-    ctx.fillStyle = grad;
-    ctx.fill();
-    ctx.restore();
-    fillSquircle(ctx, x - 3, y - 4, w + 6, 10, RADIUS.small, C.orange);
-    ctx.fillStyle = C.text;
-    ctx.font = '700 12px system-ui, sans-serif';
+    const cx = Math.round(x + w / 2);
+    const top = Math.round(y + h - 2 * T);
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.fillRect(cx - T + 3, top + 6, 2 * T, 2 * T);
+    tile(ctx, TILES.pit[0], cx - T, top);
+    tile(ctx, TILES.pit[1], cx, top);
+    tile(ctx, TILES.pit[2], cx - T, top + T);
+    tile(ctx, TILES.pit[3], cx, top + T);
+    pixelPlate(ctx, cx - T - 6, top - 6, 2 * T + 12, 10, C.orange);
+    ctx.font = TAG_FONT;
     ctx.textAlign = 'center';
-    ctx.fillText('HOPPER', cx, y + 36);
-    if (clickable) {
-      ctx.fillStyle = C.amber;
-      ctx.font = '600 10px system-ui, sans-serif';
-      ctx.fillText('click for a new session', cx, y + 52);
-    }
+    const label = clickable ? 'NEW SESSION' : 'HOPPER';
+    const lw = Math.ceil(ctx.measureText(label).width) + 12;
+    pixelPlate(ctx, cx - lw / 2, y - 2, lw, 16, PIXEL.dark);
+    ctx.fillStyle = C.amber;
+    ctx.fillText(label, cx, y + 10);
   }
 
   /** The freight train: one wagon with an engine at each end, since it shuttles both ways. */
-  private drawTrain(ctx: CanvasRenderingContext2D, t: number): void {
+  private drawTrain(ctx: CanvasRenderingContext2D, _t: number): void {
     const a = AREAS.freight;
     const cx = this.train.x;
-    const wagonX = cx - TRAIN.wagonW / 2;
+    const wagonX = Math.round(cx - TRAIN.wagonW / 2);
     const engines = [cx - TRAIN.half, cx + TRAIN.half - 40];
-    const body = ctx.createLinearGradient(0, TRAIN_Y - 22, 0, TRAIN_Y + 14);
-    body.addColorStop(0, '#f6a24a');
-    body.addColorStop(1, C.orangeDark);
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.fillRect(Math.round(cx - TRAIN.half) + 3, TRAIN_Y - 10, TRAIN.half * 2, 30);
+    // The wagon: a flatbed with hazard-striped sides.
+    pixelPlate(ctx, wagonX, TRAIN_Y - 14, TRAIN.wagonW, 30, '#4a3b3f');
     ctx.save();
-    ctx.shadowColor = 'rgba(0,0,0,0.5)';
-    ctx.shadowBlur = 10;
-    ctx.shadowOffsetY = 4;
-    fillSquircle(ctx, wagonX, TRAIN_Y - 10, TRAIN.wagonW, 24, RADIUS.small, '#4a4e55');
-    for (const ex of engines) fillSquircle(ctx, ex, TRAIN_Y - 18, 40, 32, RADIUS.medium, body);
+    ctx.beginPath();
+    ctx.rect(wagonX, TRAIN_Y + 4, TRAIN.wagonW, 14);
+    ctx.clip();
+    for (let x = wagonX, k = 0; x < wagonX + TRAIN.wagonW; x += T, k++) tile(ctx, TILES.barrier[k === 0 ? 0 : 1], x, TRAIN_Y - 4, T, T);
     ctx.restore();
-    // Cab windows face outwards; stacks sit towards the wagon.
-    fillSquircle(ctx, engines[0] + 4, TRAIN_Y - 12, 13, 10, RADIUS.small, '#16181b');
-    fillSquircle(ctx, engines[1] + 23, TRAIN_Y - 12, 13, 10, RADIUS.small, '#16181b');
-    fillSquircle(ctx, engines[0] + 26, TRAIN_Y - 27, 8, 10, RADIUS.small, '#6b6f76');
-    fillSquircle(ctx, engines[1] + 6, TRAIN_Y - 27, 8, 10, RADIUS.small, '#6b6f76');
-    for (const wx of [wagonX + 16, wagonX + TRAIN.wagonW - 16, engines[0] + 10, engines[0] + 30, engines[1] + 10, engines[1] + 30]) {
-      squircleAt(ctx, wx, TRAIN_Y + 15, 11);
-      ctx.fillStyle = '#121315';
-      ctx.fill();
-    }
+    // An engine at each end, facing out.
+    engines.forEach((ex, k) => {
+      ctx.save();
+      if (k === 0) {
+        ctx.translate(Math.round(ex) + 40, 0);
+        ctx.scale(-1, 1);
+        tile(ctx, TILES.cart, 0, TRAIN_Y - 26, 40, 40);
+      } else {
+        tile(ctx, TILES.cart, Math.round(ex), TRAIN_Y - 26, 40, 40);
+      }
+      ctx.restore();
+    });
     // Only the engine in front, the one doing the pulling, smokes.
     this.smoke.source('engine-east', { x: engines[1] + 10, y: TRAIN_Y - 31 }, this.train.heading > 0, 'engine');
     this.smoke.source('engine-west', { x: engines[0] + 30, y: TRAIN_Y - 31 }, this.train.heading < 0, 'engine');
-    ctx.fillStyle = C.dim;
-    ctx.font = '600 11px system-ui, sans-serif';
+    ctx.font = TAG_FONT;
     ctx.textAlign = 'center';
-    ctx.fillText(`${this.archivedCount} archived · click to browse`, a.x + a.w / 2, a.y + a.h - 12);
+    const label = `${this.archivedCount} archived · click to browse`;
+    const lw = Math.ceil(ctx.measureText(label).width) + 12;
+    pixelPlate(ctx, a.x + a.w / 2 - lw / 2, a.y + a.h - 24, lw, 16, PIXEL.dark);
+    ctx.fillStyle = C.text;
+    ctx.fillText(label, a.x + a.w / 2, a.y + a.h - 12);
   }
 
   private drawCrate(ctx: CanvasRenderingContext2D, c: CrateView, s: Sprite, hover: boolean, selected: boolean): void {
@@ -998,77 +996,74 @@ export class Scene {
     const off = this.pileOffset(s);
     const x = Math.round(off.x - CRATE_W / 2);
     const y = Math.round(off.y - CRATE_H / 2);
-    const cx = x + CRATE_W / 2;
     // Ended sessions look dimmed wherever their crate is: parked, on a belt, on a crane or on the train.
     const parked = c.zone === 'storage';
     const buried = !moving && !away(s) && this.covered(s);
-
     const holder = this.heldBy(c.id);
     const lifted = holder ? holder.lift : 0;
-    ctx.save();
-    if (lifted) {
-      // Top-down: a lifted crate is closer to the camera (bigger) and its shadow falls further away.
-      const k = 1 + 0.08 * lifted;
-      ctx.translate(cx, y + CRATE_H / 2);
-      ctx.scale(k, k);
-      ctx.translate(-cx, -(y + CRATE_H / 2));
-    }
-    ctx.save();
-    ctx.globalAlpha = parked ? 0.62 : 1;
-    ctx.shadowColor = 'rgba(0,0,0,0.55)';
-    ctx.shadowBlur = 8 + 12 * lifted;
-    ctx.shadowOffsetY = 4 + 16 * lifted;
-    const body = ctx.createLinearGradient(0, y, 0, y + CRATE_H);
-    body.addColorStop(0, crateColor(c.id, 58));
-    body.addColorStop(1, crateColor(c.id, 38));
-    fillSquircle(ctx, x, y, CRATE_W, CRATE_H, RADIUS.crate, body);
-    ctx.restore();
-    if (buried) {
-      ctx.restore();
-      return;
-    }
 
     ctx.save();
     ctx.globalAlpha = parked ? 0.62 : 1;
-    ctx.strokeStyle = crateColor(c.id, 26);
-    ctx.lineWidth = 2.5;
-    squirclePath(ctx, x + 1.5, y + 1.5, CRATE_W - 3, CRATE_H - 3, RADIUS.crate - 1);
-    ctx.stroke();
-    fillSquircle(ctx, x + 6, y + 7, CRATE_W - 12, CRATE_H - 14, RADIUS.medium, 'rgba(14,12,10,0.8)');
-    ctx.fillStyle = '#fff';
-    ctx.font = '700 12px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    const lines = wrap(ctx, c.label, CRATE_W - 22, 2);
-    const top = y + CRATE_H / 2 - (lines.length - 1) * 7 + 4;
-    lines.forEach((l, i) => ctx.fillText(l, cx, top + i * 14));
+    // Top-down: a lifted crate is closer to the camera, so its shadow falls further away.
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.fillRect(x + 2 + 4 * lifted, y + 4 + 10 * lifted, CRATE_W, CRATE_H);
+    const size = Math.round(CRATE_W * (1 + 0.12 * lifted));
+    const bx = Math.round(x + (CRATE_W - size) / 2);
+    const by = Math.round(y + (CRATE_H - size) / 2);
+    tile(ctx, TILES.box, bx, by, size, size);
+    // The session's colour as a sticker on the box, so a crate is known by more than its tag.
+    pixelPlate(ctx, bx + size - 12, by + 6, 8, 8, crateColor(c.id, 55));
     ctx.restore();
-    if (holder) {
-      ctx.save();
-      ctx.strokeStyle = 'rgba(147,197,253,0.6)';
-      ctx.shadowColor = '#60a5fa';
-      ctx.shadowBlur = 10;
-      ctx.lineWidth = 2;
-      squirclePath(ctx, x - 2, y - 2, CRATE_W + 4, CRATE_H + 4, RADIUS.crate + 1);
-      ctx.stroke();
-      ctx.restore();
+    if (buried) return;
+
+    if (holder) outline(ctx, bx - 2, by - 2, size + 4, size + 4, 'rgba(147,197,253,0.9)');
+    if (selected || hover) outline(ctx, x - 4, y - 4, CRATE_W + 8, CRATE_H + 8, selected ? C.amber : '#fff');
+    // Moving crates keep their tag short; parked and hovered ones show the whole label. In an assembler the tag
+    // hangs off the machine on the side facing the bus (the tool sign takes the other side).
+    const inMachine = !moving && s.phase === 'floor' && s.at.zone === 'working';
+    const slot = NET.working.slots[s.at.slot]?.pos;
+    if (inMachine && slot) {
+      const topRow = slot.y < TOP_ROW_Y + 1;
+      this.drawTag(ctx, c, { cx: slot.x, top: topRow ? slot.y + MACHINE_H / 2 + 3 : undefined, bottom: topRow ? undefined : slot.y - MACHINE_H / 2 - 3 }, parked, !hover);
+    } else {
+      this.drawTag(ctx, c, { left: x + CRATE_W, cy: y + CRATE_H / 2 }, parked, moving && !hover);
+    }
+  }
+
+  /**
+   * The label tag: a pixel card with the label, and the ticket under it when it differs. Tied to the crate's side
+   * (`left`, `cy`), or centred on `cx` with its top or bottom edge at `top` / `bottom`.
+   */
+  private drawTag(ctx: CanvasRenderingContext2D, c: CrateView, at: { left?: number; cy?: number; cx?: number; top?: number; bottom?: number }, dim: boolean, brief: boolean): void {
+    ctx.save();
+    ctx.globalAlpha = dim ? 0.7 : 1;
+    ctx.font = TAG_FONT;
+    const label = short(c.label, brief ? 14 : 22);
+    const key = !brief && c.jiraKey && c.jiraKey !== c.label ? c.jiraKey : undefined;
+    const w = Math.ceil(Math.max(ctx.measureText(label).width, key ? ctx.measureText(key).width : 0)) + 10;
+    const h = key ? 26 : 15;
+    let tx: number;
+    let ty: number;
+    if (at.left !== undefined && at.cy !== undefined) {
+      tx = at.left + 6;
+      ty = Math.round(at.cy - h / 2);
+      ctx.fillStyle = PIXEL.outline;
+      ctx.fillRect(at.left, at.cy - 1, 6, 2);
+    } else {
+      tx = Math.round((at.cx ?? 0) - w / 2);
+      ty = at.top !== undefined ? at.top : (at.bottom ?? 0) - h;
+    }
+    pixelPlate(ctx, tx, ty, w, h, PIXEL.card);
+    ctx.fillStyle = crateColor(c.id, 45);
+    ctx.fillRect(tx + 2, ty + 2, 2, h - 4);
+    ctx.fillStyle = PIXEL.ink;
+    ctx.textAlign = 'left';
+    ctx.fillText(label, tx + 6, ty + 11);
+    if (key) {
+      ctx.fillStyle = PIXEL.inkDim;
+      ctx.fillText(key, tx + 6, ty + 22);
     }
     ctx.restore();
-
-    if (selected || hover) {
-      ctx.strokeStyle = selected ? C.amber : 'rgba(255,255,255,0.85)';
-      ctx.lineWidth = 2;
-      squirclePath(ctx, x - 5, y - 5, CRATE_W + 10, CRATE_H + 10, RADIUS.crate + 3);
-      ctx.stroke();
-    }
-
-    ctx.textAlign = 'center';
-    if (c.jiraKey && c.jiraKey !== c.label && (!moving || hover)) {
-      ctx.font = '700 10px ui-monospace, monospace';
-      const w = ctx.measureText(c.jiraKey).width + 12;
-      fillSquircle(ctx, cx - w / 2, y + CRATE_H + 3, w, 15, RADIUS.small, 'rgba(14,12,10,0.75)');
-      ctx.fillStyle = C.text;
-      ctx.fillText(c.jiraKey, cx, y + CRATE_H + 14);
-    }
   }
 
   /** Crate badges (SHIP? everywhere; pile count and wait time when parked), drawn last so nothing covers them. */
@@ -1080,28 +1075,28 @@ export class Scene {
       const top = this.pileOffset(s);
       const x = Math.round(top.x - CRATE_W / 2);
       const y = Math.round(top.y - CRATE_H / 2);
-      const cx = x + CRATE_W / 2;
+      ctx.font = TAG_FONT;
       ctx.textAlign = 'center';
       const under = parked ? this.restingPileMates(s).filter((o) => o.pileRank > s.pileRank).length : 0;
       if (under > 0) {
         const label = `+${under}`;
-        ctx.font = '800 10px system-ui, sans-serif';
-        const w = ctx.measureText(label).width + 10;
-        fillSquircle(ctx, x - 8, y - 8, w, 16, RADIUS.small, '#e5e7eb');
-        ctx.fillStyle = '#111';
-        ctx.fillText(label, x - 8 + w / 2, y + 4);
+        const w = Math.ceil(ctx.measureText(label).width) + 8;
+        pixelPlate(ctx, x - 10, y - 10, w, 14, PIXEL.card);
+        ctx.fillStyle = PIXEL.ink;
+        ctx.fillText(label, x - 10 + w / 2, y + 1);
       }
       if (parked && c.zone === 'dock') {
-        ctx.fillStyle = C.dim;
-        ctx.font = '10px system-ui, sans-serif';
-        ctx.fillText(`waiting ${minutes(this.now() - c.zoneSince)}`, cx, y - 6);
+        const label = minutes(this.now() - c.zoneSince);
+        const w = Math.ceil(ctx.measureText(label).width) + 8;
+        pixelPlate(ctx, x + CRATE_W / 2 - w / 2, y - 18, w, 14, PIXEL.dark);
+        ctx.fillStyle = C.amber;
+        ctx.fillText(label, x + CRATE_W / 2, y - 7);
       }
       // "Ready to ship" belongs to the session, so it travels with the crate.
       if (c.readyToShip) {
-        fillSquircle(ctx, x + CRATE_W - 26, y - 9, 36, 15, RADIUS.small, C.ship);
+        pixelPlate(ctx, x - 6, y + CRATE_H - 6, 34, 14, C.ship);
         ctx.fillStyle = '#052e22';
-        ctx.font = '800 9px system-ui, sans-serif';
-        ctx.fillText('SHIP?', x + CRATE_W - 8, y + 2);
+        ctx.fillText('SHIP?', x + 11, y + CRATE_H + 5);
       }
     }
   }
