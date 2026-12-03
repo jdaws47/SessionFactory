@@ -14,12 +14,14 @@ export interface Pose extends Point {
 export class Track {
   readonly len: number[] = [0];
   readonly total: number;
-  /** Distances where independent belt sections meet (accumulation joints). Empty = one section. */
+  /** Distances where its sections meet: its junctions (set once the network is built). Empty = one section. */
   splits: number[] = [];
 
   constructor(
     readonly pts: Point[],
     readonly closed = false,
+    /** The corners it was laid out with (before rounding): where a branch's leg meets the belt it splits off or joins. */
+    readonly bends: Point[] = [],
   ) {
     const all = closed ? [...pts, pts[0]] : pts;
     for (let i = 1; i < all.length; i++) this.len.push(this.len[i - 1] + Math.hypot(all[i].x - all[i - 1].x, all[i].y - all[i - 1].y));
@@ -116,6 +118,11 @@ export function rounded(points: Point[], r: number, closed = false): Point[] {
   return out;
 }
 
+/** An open belt along an orthogonal polyline, its corners rounded. */
+function belt(points: Point[]): Track {
+  return new Track(rounded(points, R), false, points.slice(1, -1));
+}
+
 export interface StubSlot {
   kind: 'stub';
   pos: Point;
@@ -146,13 +153,14 @@ export type Slot = StubSlot | TrackSlot | CraneSlot;
 export interface ZoneNet {
   /** One-way belt from the loop, through the zone, back to the loop. */
   track: Track;
-  /** The dock's recycle loop: splits off just past the front, runs back underneath, merges in at the back. */
-  recycle?: { track: Track; divergeS: number; mergeS: number };
+  /**
+   * The dock's way out: a chute from each spot down to the return lane (joining it at `mergeS`), which runs to the loop.
+   * The back spot's chute is the start of the return lane itself (mergeS 0).
+   */
+  exit?: { track: Track; chutes: { track: Track; mergeS: number }[] };
   slots: Slot[];
   entryLoopS: number;
   exitLoopS: number;
-  /** Where the zone belt branches off the loop and where it rejoins it. */
-  junctions: Point[];
 }
 
 /** Loop ends sit far enough in that a crate rounding the bend stays on screen (half a crate is 59px). */
@@ -213,21 +221,20 @@ function stubSlot(track: Track, busY: number, pos: Point): StubSlot {
   return {
     kind: 'stub',
     pos,
-    in: new Track(rounded([diverge, { x: inX, y: busY }, { x: inX, y: pos.y }, pos], R)),
-    out: new Track(rounded([pos, { x: outX, y: pos.y }, { x: outX, y: busY }, merge], R)),
+    in: belt([diverge, { x: inX, y: busY }, { x: inX, y: pos.y }, pos]),
+    out: belt([pos, { x: outX, y: pos.y }, { x: outX, y: busY }, merge]),
     divergeS: track.project(diverge),
     mergeS: track.project(merge),
   };
 }
 
 function zone(points: Point[], makeSlots: (t: Track) => Slot[]): ZoneNet {
-  const track = new Track(rounded(points, R));
+  const track = belt(points);
   return {
     track,
     slots: makeSlots(track),
     entryLoopS: LOOP.project(track.pts[0]),
     exitLoopS: LOOP.project(track.pts[track.pts.length - 1]),
-    junctions: [points[1], points[points.length - 2]],
   };
 }
 
@@ -237,14 +244,13 @@ function zone(points: Point[], makeSlots: (t: Track) => Slot[]): ZoneNet {
  */
 function hopperLine(): ZoneNet {
   const corner = { x: HOPPER_DROP.x, y: LANE_TOP };
-  const track = new Track(rounded([HOPPER_DROP, corner, { x: HOPPER_DROP.x + R, y: LANE_TOP }], R));
+  const track = belt([HOPPER_DROP, corner, { x: HOPPER_DROP.x + R, y: LANE_TOP }]);
   const exitLoopS = LOOP.project(track.pts[track.pts.length - 1]);
   return {
     track,
     slots: trackSlots(track, [{ x: HOPPER_DROP.x, y: 324 }]),
     entryLoopS: exitLoopS,
     exitLoopS,
-    junctions: [corner],
   };
 }
 
@@ -254,38 +260,77 @@ function trackSlots(track: Track, positions: Point[]): TrackSlot[] {
 
 const TOP_BUS = 220;
 const TOP_ROWS = [148, 292];
-export const MACHINE_COLUMNS = [450, 675, 900, 1125, 1350];
+/** Three columns of two assemblers: six is plenty, and it leaves the hall's right side for storage. */
+export const MACHINE_COLUMNS = [450, 675, 900];
 
 export const HOPPER_DROP: Point = { x: 145, y: 220 };
-export const DOCK_FRONT_X = 221;
+/** Far enough from the return lane's climb that the entrance's turn down in front of the front spot joins the lane on a straight. */
+export const DOCK_FRONT_X = 325;
 export const DOCK_Y = 585;
-export const RECYCLE_Y = 715;
-export const DOCK_IN_X = 881;
+/** The return lane runs under the queue at this height, just clear of the crates above it. */
+export const RETURN_Y = 665;
+/** Just past the back spot's crate, with room for the entrance to bend down from the loop. */
+export const DOCK_IN_X = 1130;
 export const DOCK_OUT_X = 111;
-/** Crate width plus a small gap. */
-const DOCK_SPACING = 128;
+/**
+ * Spot to spot. Each crate sits centred between the splitters either side of it; a leaving crate drives forward until
+ * it is over the splitter ahead (half a spot on) and turns down there, still clear of the crate parked in front: a
+ * crate's width with the interlocking's margin (116px), plus half a belt cell (a crate stands anywhere within 4px of
+ * its cell's centre).
+ */
+const DOCK_SPACING = 240;
+/** How far ahead of its spot a spot's splitter (and chute) sits: halfway to the next spot. */
+const CHUTE_AHEAD = DOCK_SPACING / 2;
 
 /**
- * The loading dock: in-leg down from the loop, a queue running left past the operator, out-leg back up.
- * A recycle loop splits off just past the front, runs back under the queue and merges in at the back, so
- * crates that must clear the way for a departure circulate inside the dock instead of lapping the main loop.
- * The queue is an accumulation conveyor (one section per spot).
+ * The loading dock is conveyors only. The entrance runs down from the loop and along the queue, ending at the front
+ * spot; crates only ever move up it. In the gap ahead of every spot a splitter sends a chute down to the return lane,
+ * which runs under the queue and climbs back to the loop. A crate leaves from its spot by moving forward into the
+ * splitter and down its chute; crates moving up to fill a spot roll straight past the splitters.
  */
 function dockLine(): ZoneNet {
-  const z = zone(bottomZoneTrack(DOCK_IN_X, DOCK_OUT_X, DOCK_Y), (t) => trackSlots(t, [0, 1, 2, 3, 4].map((i) => ({ x: DOCK_FRONT_X + i * DOCK_SPACING, y: DOCK_Y }))));
-  const spots = z.slots.map((q) => (q.kind === 'track' ? q.s : 0)).sort((a, b) => a - b);
-  z.track.splits = spots.slice(1).map((v, i) => (v + spots[i]) / 2);
-  const downX = DOCK_OUT_X + 28;
-  // The recycle belt climbs back up to the in-leg's corner from below, so the two legs meet head-on at one
-  // merger instead of running side by side, and the merge sits right at the back of the queue.
-  const upX = DOCK_IN_X;
-  const diverge = { x: downX + R, y: DOCK_Y };
-  const merge = { x: upX - R, y: DOCK_Y };
-  const track = new Track(rounded([diverge, { x: downX, y: DOCK_Y }, { x: downX, y: RECYCLE_Y }, { x: upX, y: RECYCLE_Y }, { x: upX, y: DOCK_Y }, merge], R));
-  z.recycle = { track, divergeS: z.track.project(diverge), mergeS: z.track.project(merge) };
-  // Splitter just past the front, merger where the recycle belt meets the in-leg's corner.
-  z.junctions = [...z.junctions, { x: downX, y: DOCK_Y }, { x: upX, y: DOCK_Y }];
-  return z;
+  const spotsAt = [0, 1, 2, 3].map((i) => ({ x: DOCK_FRONT_X + i * DOCK_SPACING, y: DOCK_Y }));
+  const front = spotsAt[0];
+  // The entrance carries on past the front spot and turns down half a spot in front of it, the same distance as
+  // every other spot's splitter, then joins the return lane: that turn is the front spot's way out.
+  const turn = front.x - CHUTE_AHEAD;
+  const entrance = belt([
+    { x: DOCK_IN_X + R, y: LANE_BOTTOM },
+    { x: DOCK_IN_X, y: LANE_BOTTOM },
+    { x: DOCK_IN_X, y: DOCK_Y },
+    { x: turn, y: DOCK_Y },
+    { x: turn, y: RETURN_Y },
+    { x: turn - R, y: RETURN_Y },
+  ]);
+  const slots = trackSlots(entrance, spotsAt);
+  const backAt = spotsAt.length - 1;
+  const back = spotsAt[backAt];
+  // The back spot's chute is where the return lane starts: one belt from the splitter ahead of the back spot, down,
+  // along under the queue and up to the loop. Like every chute it leaves the entrance at its splitter, so the entrance
+  // runs as one belt up to there.
+  const lane = belt([
+    { x: back.x - CHUTE_AHEAD + R, y: DOCK_Y },
+    { x: back.x - CHUTE_AHEAD, y: DOCK_Y },
+    { x: back.x - CHUTE_AHEAD, y: RETURN_Y },
+    { x: DOCK_OUT_X, y: RETURN_Y },
+    { x: DOCK_OUT_X, y: LANE_BOTTOM },
+    { x: DOCK_OUT_X - R, y: LANE_BOTTOM },
+  ]);
+  // The spots in between have their own chutes: down from the splitter ahead of the spot onto the return lane.
+  const chutes = spotsAt.map((p, i) => {
+    if (i === 0) return { track: entrance, mergeS: lane.project(entrance.pts[entrance.pts.length - 1]) };
+    if (i === backAt) return { track: lane, mergeS: 0 };
+    const down = p.x - CHUTE_AHEAD;
+    const merge = { x: down - R, y: RETURN_Y };
+    return { track: belt([{ x: down + R, y: DOCK_Y }, { x: down, y: DOCK_Y }, { x: down, y: RETURN_Y }, merge]), mergeS: lane.project(merge) };
+  });
+  return {
+    track: entrance,
+    exit: { track: lane, chutes },
+    slots,
+    entryLoopS: LOOP.project(entrance.pts[0]),
+    exitLoopS: LOOP.project(lane.pts[lane.pts.length - 1]),
+  };
 }
 
 /**
@@ -306,19 +351,23 @@ export const FREIGHT = {
 
 /** Storage yard: belt along the top, crane field below. */
 export const YARD = {
-  busY: 582,
-  /** The yard belt's legs sit symmetrically about the yard centre (1093). */
-  inX: 1193,
-  outX: 993,
-  /** One transfer point, the middle of the belt through the yard: crates are picked up and set down here. */
-  pickup: { x: 1093, y: 582 },
-  drop: { x: 1093, y: 582 },
-  columns: [1030, 1156],
-  rows: [662, 740, 818],
+  /** Above the loop, in the top-right of the hall: its belt runs 75px above the loop's top lane, the yard above it. */
+  busY: 330,
+  /** The yard belt's legs sit symmetrically about the yard centre (1275); its belt runs left to right. */
+  inX: 1150,
+  outX: 1400,
+  /**
+   * Two transfer points over the yard's columns: arriving crates stop at the pickup (upstream) to be lifted in;
+   * leaving crates are set down at the drop (downstream), so one coming in never stands where one going out lands.
+   */
+  pickup: { x: 1212, y: 330 },
+  drop: { x: 1338, y: 330 },
+  columns: [1212, 1338],
+  rows: [254, 180, 106],
   /** Rails stand outside the belt's legs, with clear space between them and any crate in the yard. */
-  rails: { left: 958, right: 1228, top: 562, bottom: 854 },
-  /** Where the crane parks between jobs: between the belt and the first row, under the transfer point. */
-  home: { x: 1093, y: 622 },
+  rails: { left: 1115, right: 1435, top: 70, bottom: 346 },
+  /** Where the crane parks between jobs: between the belt and the first row, over the transfer points. */
+  home: { x: 1275, y: 292 },
 };
 
 function freightStation(track: Track): CraneSlot[] {
@@ -334,24 +383,67 @@ function craneYard(track: Track): CraneSlot[] {
 
 export const NET: Record<Area, ZoneNet> = {
   intake: hopperLine(),
-  working: zone(topZoneTrack(310, 1485, TOP_BUS), (t) => TOP_ROWS.flatMap((y) => MACHINE_COLUMNS.map((x) => stubSlot(t, TOP_BUS, { x, y })))),
+  working: zone(topZoneTrack(310, 1040, TOP_BUS), (t) => TOP_ROWS.flatMap((y) => MACHINE_COLUMNS.map((x) => stubSlot(t, TOP_BUS, { x, y })))),
   freight: zone(bottomZoneTrack(FREIGHT.inX, FREIGHT.outX, FREIGHT.busY), freightStation),
   dock: dockLine(),
-  storage: zone(bottomZoneTrack(YARD.inX, YARD.outX, YARD.busY), craneYard),
+  storage: zone(topZoneTrack(YARD.inX, YARD.outX, YARD.busY), craneYard),
 };
 
 export const HOPPER_S = 0;
 
-/** Draw order: slot branches under zone belts, zone belts under the main loop. */
+/** Draw order: slot branches under zone belts, zone belts under the main loop; a belt is drawn under the belt it merges into. */
 export const ALL_TRACKS: Track[] = [
   ...Object.values(NET).flatMap((z) => z.slots.flatMap((s) => (s.kind === 'stub' ? [s.in, s.out] : []))),
-  ...Object.values(NET).flatMap((z) => (z.recycle ? [z.recycle.track] : [])),
+  ...Object.values(NET).flatMap((z) => (z.exit ? z.exit.chutes.map((c) => c.track).filter((t) => t !== z.exit!.track && t !== z.track) : [])),
   ...Object.values(NET).map((z) => z.track),
+  // The dock's return lane after its entrance, which ends on it.
+  ...Object.values(NET).flatMap((z) => (z.exit ? [z.exit.track] : [])),
   LOOP,
 ];
 
-/** Where zone belts split off and merge into the loop (drawn as splitter/merger blocks). */
-export const JUNCTIONS: Point[] = Object.values(NET).flatMap((z) => z.junctions);
+/**
+ * Where belts meet. A belt is one-way and never crosses another: it can only start partway along another belt (a
+ * splitter, where crates turn off onto it) or end partway along one (a merger, where they join it). Found from the
+ * network itself, so every such point is one.
+ */
+export interface Junction {
+  kind: 'splitter' | 'merger';
+  /** The belt that runs on through the junction. */
+  main: Track;
+  /** The belt that starts (splitter) or ends (merger) there. */
+  branch: Track;
+  /** Where the branch's leg meets the main belt (the corner of its turn), where the block is drawn. */
+  at: Point;
+}
+
+/** Whether a point lies on a track partway along it (not at either end). */
+function partwayAlong(p: Point, t: Track): boolean {
+  const s = t.project(p);
+  const q = t.at(s);
+  return Math.hypot(q.x - p.x, q.y - p.y) < 1 && (t.closed || (s > 1 && s < t.total - 1));
+}
+
+function findJunctions(tracks: Track[]): Junction[] {
+  const out: Junction[] = [];
+  for (const branch of tracks) {
+    for (const main of tracks) {
+      if (main === branch) continue;
+      const pts = branch.pts;
+      // The block stands at the branch's first corner (where its leg leaves the main belt) or its last (where it joins).
+      if (partwayAlong(pts[0], main)) out.push({ kind: 'splitter', main, branch, at: branch.bends[0] ?? pts[0] });
+      if (partwayAlong(pts[pts.length - 1], main)) out.push({ kind: 'merger', main, branch, at: branch.bends[branch.bends.length - 1] ?? pts[pts.length - 1] });
+    }
+  }
+  return out;
+}
+
+export const JUNCTIONS: Junction[] = findJunctions(ALL_TRACKS);
+
+// Every belt is cut into sections at its junctions, and only there: a section runs or stands still as one.
+for (const t of ALL_TRACKS) {
+  const at = JUNCTIONS.filter((j) => j.main === t).map((j) => Math.round(t.project(j.at) * 2) / 2);
+  t.splits = [...new Set(at)].filter((s) => t.closed || (s > 1 && s < t.total - 1)).sort((a, b) => a - b);
+}
 
 /** A point on a crate's route, tagged with the belt carrying it there (none for slots and the hopper drop). */
 export interface Waypoint extends Point {
@@ -367,6 +459,8 @@ function on(track: Track, pts: Point[]): Waypoint[] {
 function leave(zoneName: Area, slot: number): Waypoint[] {
   const z = NET[zoneName];
   const s = z.slots[slot];
+  // Out of the dock: down its spot's chute and along the return lane.
+  if (z.exit) return downChute(slot);
   if (s.kind === 'stub') return [s.pos, ...on(s.out, s.out.pts), ...on(z.track, z.track.between(s.mergeS, z.track.total))];
   if (s.kind === 'crane') return [s.pos, { ...s.drop, crane: zoneName }, ...on(z.track, z.track.between(s.dropS, z.track.total))];
   return on(z.track, z.track.between(s.s, z.track.total));
@@ -378,6 +472,35 @@ function arrive(zoneName: Area, slot: number): Waypoint[] {
   if (s.kind === 'stub') return [...on(z.track, z.track.between(0, s.divergeS)), ...on(s.in, s.in.pts), s.pos];
   if (s.kind === 'crane') return [...on(z.track, z.track.between(0, s.pickupS)), s.pickup, { ...s.pos, crane: zoneName }];
   return [...on(z.track, z.track.between(0, s.s)), s.pos];
+}
+
+/** From a dock spot down its chute and along the return lane back to the loop. */
+function downChute(slot: number): Waypoint[] {
+  const { track: lane, chutes } = NET.dock.exit!;
+  const chute = chutes[slot];
+  const entrance = NET.dock.track;
+  const from = (NET.dock.slots[slot] as TrackSlot).s;
+  // The front spot's way out is the entrance carrying on from it.
+  if (chute.track === entrance) return [...on(entrance, entrance.between(from, entrance.total)), ...on(lane, lane.between(chute.mergeS, lane.total))];
+  // Any other spot rides the entrance up to its splitter, then down its chute.
+  const ride = on(entrance, entrance.between(from, entrance.project(chute.track.pts[0])));
+  if (chute.track === lane) return [...ride, ...on(lane, lane.pts)];
+  return [...ride, ...on(chute.track, chute.track.pts), ...on(lane, lane.between(chute.mergeS, lane.total))];
+}
+
+/**
+ * Route for a crate riding up the dock's entrance (at distance `s` along it) that leaves the dock: on up to the next
+ * splitter ahead of it (or the end of the entrance), down that chute, along the return lane and round to `to`.
+ */
+export function leaveDockFrom(s: number, to: SlotRef): Waypoint[] {
+  const z = NET.dock;
+  const { track: lane, chutes } = z.exit!;
+  // Where each chute leaves the entrance: at its splitter (the front chute's is the entrance's end).
+  const turns = chutes.map((c) => ({ chute: c, at: c.track === z.track ? z.track.total : z.track.project(c.track.pts[0]) }));
+  const next = turns.filter((t) => t.at >= s - 1).sort((a, b) => a.at - b.at)[0];
+  const chute = next.chute.track;
+  const rest = chute === lane ? on(lane, lane.pts) : [...(chute === z.track ? [] : on(chute, chute.pts)), ...on(lane, lane.between(next.chute.mergeS, lane.total))];
+  return [...on(z.track, z.track.between(s, next.at)), ...rest, ...on(LOOP, LOOP.between(z.exitLoopS, NET[to.zone].entryLoopS)), ...arrive(to.zone, to.slot)];
 }
 
 export interface SlotRef {
@@ -396,15 +519,6 @@ export function travel(from: SlotRef, to: SlotRef, lap = false): Waypoint[] {
   if (from.zone === to.zone && a.kind === 'crane' && b.kind === 'crane') return [a.pos, { ...b.pos, crane: to.zone }];
   if (from.zone === to.zone && a.kind === 'track' && b.kind === 'track' && b.s >= a.s && !lap) {
     return [...on(NET[to.zone].track, NET[to.zone].track.between(a.s, b.s)), b.pos];
-  }
-  if (lap && !(from.zone === to.zone && NET[to.zone].recycle)) {
-    return [...leave(from.zone, from.slot), ...on(LOOP, LOOP.between(NET[from.zone].exitLoopS, NET[to.zone].entryLoopS)), ...arrive(to.zone, to.slot)];
-  }
-  const recycle = NET[to.zone].recycle;
-  if (from.zone === to.zone && recycle && a.kind === 'track' && b.kind === 'track' && (lap || b.s < a.s)) {
-    // Round the dock's own recycle loop rather than the main loop.
-    const main = NET[to.zone].track;
-    return [...on(main, main.between(a.s, recycle.divergeS)), ...on(recycle.track, recycle.track.pts), ...on(main, main.between(recycle.mergeS, b.s)), b.pos];
   }
   return [...leave(from.zone, from.slot), ...on(LOOP, LOOP.between(NET[from.zone].exitLoopS, NET[to.zone].entryLoopS)), ...arrive(to.zone, to.slot)];
 }

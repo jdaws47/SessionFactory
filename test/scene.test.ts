@@ -1,18 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
 import { LOOP, NET } from '../web/belts';
+import { sectionKey } from '../web/paint';
 import { Scene, type Sprite } from '../web/scene';
 import { WAREHOUSE_X } from '../web/warehouse';
 import type { CrateView } from '../src/shared/types';
+import { crate, runFloor } from './floor';
 import { serve } from './helpers';
 
-function crate(id: string, zone: CrateView['zone'], zoneSince: number): CrateView {
-  return { id, sessionIds: [id], cwd: '/cr', repo: 'cr', label: id, labelSource: 'auto', zone, zoneSince, turns: 2, startedAt: zoneSince, updatedAt: zoneSince, archived: false, archiveCount: 0, reactivationCount: 0 };
-}
 
 const sprite = (scene: Scene, id: string) => scene.inspect().sprites.get(id)!;
 const route = (s: Sprite) => [...s.path, ...(s.next?.path ?? [])];
-const recycles = (s: Sprite) => route(s).some((p) => p.track === NET.dock.recycle!.track);
 const usesDockBelt = (s: Sprite) => route(s).some((p) => p.track === NET.dock.track);
+const spotX = (slot: number) => NET.dock.slots[slot].pos.x;
 
 function step(scene: Scene, seconds: number, until?: () => boolean): void {
   for (let t = 0; t < seconds; t += 1 / 60) {
@@ -21,8 +20,45 @@ function step(scene: Scene, seconds: number, until?: () => boolean): void {
   }
 }
 
-describe('dock departures while a crate is still arriving', () => {
-  it('a crate resumed before it reaches the dock turns back on the loop, and nobody recycles', () => {
+describe('belt sections', () => {
+  it('every section of the main loop runs, all together, while the rest of an idle floor stands still', () => {
+    const scene = new Scene();
+    step(scene, 1);
+    const offsets = scene.inspect().beltOffset;
+    const keys = LOOP.sections().map((_, i) => sectionKey(LOOP, i));
+    expect(keys.length).toBeGreaterThan(1);
+    expect([...offsets.keys()].sort()).toEqual([...keys].sort());
+    const first = offsets.get(keys[0])!;
+    expect(first).toBeGreaterThan(0);
+    for (const k of keys) expect(offsets.get(k)).toBeCloseTo(first, 6);
+  });
+});
+
+describe('a crate held up for good', () => {
+  it('is reported once, with the crate it waits on, rather than freezing silently', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const scene = new Scene();
+      serve(scene, [crate('A', 'dock', 100), crate('B', 'dock', 200)], 1000);
+      step(scene, 20);
+      // Force a standoff the floor never makes on its own: B is sent on up the entrance, through A, which never moves.
+      const b = sprite(scene, 'B');
+      const belt = NET.dock.track;
+      b.path = belt.between(belt.project(b), belt.total).map((p) => ({ ...p, track: belt }));
+      b.currentTo = { zone: 'working', slot: 0 };
+      step(scene, 50);
+      expect(warn).not.toHaveBeenCalled();
+      step(scene, 80);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0][0]).toContain('waited 60s on A (A)');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+describe('leaving the dock', () => {
+  it('a crate resumed before it reaches the dock turns back on the loop', () => {
     const scene = new Scene();
     const a = crate('A', 'dock', 100);
     let x = crate('X', 'working', 200);
@@ -31,152 +67,106 @@ describe('dock departures while a crate is still arriving', () => {
     serve(scene, [a, x], 1100);
     step(scene, 0.5);
     expect(usesDockBelt(sprite(scene, 'X'))).toBe(true);
-
     x = { ...x, zone: 'working', zoneSince: 400 };
     serve(scene, [a, x], 1200);
-    expect(recycles(sprite(scene, 'A'))).toBe(false);
     expect(usesDockBelt(sprite(scene, 'X'))).toBe(false);
   });
 
-  it('a crate already riding into the dock settles first; the ones in front recycle only then', () => {
+  it('a leaving crate goes down its own spot\'s chute, front or further back, and the rest only ever move up', () => {
     const scene = new Scene();
-    const a = crate('A', 'dock', 100);
-    let x = crate('X', 'working', 200);
-    serve(scene, [a, x], 1000);
-    x = { ...x, zone: 'dock', zoneSince: 300 };
-    serve(scene, [a, x], 1100);
-    step(scene, 60, () => sprite(scene, 'X').path[0]?.track === NET.dock.track);
-    expect(sprite(scene, 'X').path[0]?.track).toBe(NET.dock.track);
-
-    x = { ...x, zone: 'working', zoneSince: 400 };
-    serve(scene, [a, x], 1200);
-    expect(recycles(sprite(scene, 'A'))).toBe(false);
-
-    step(scene, 60, () => recycles(sprite(scene, 'A')));
-    const settledX = sprite(scene, 'X');
-    expect(recycles(sprite(scene, 'A'))).toBe(true);
-    expect(route(settledX).some((p) => p.track === NET.dock.track)).toBe(true);
-  });
-});
-
-describe('no teleporting', () => {
-  it('a crate going round the dock recycle loop that is sent elsewhere finishes the loop first', () => {
-    const scene = new Scene();
-    let crates = [crate('A', 'dock', 100), crate('B', 'dock', 200), crate('C', 'dock', 300)];
+    let crates = [crate('A', 'dock', 100), crate('B', 'dock', 200), crate('C', 'dock', 300), crate('D', 'dock', 400)];
     serve(scene, crates, 1000);
-    crates = crates.map((c) => (c.id === 'B' ? { ...c, zone: 'working', zoneSince: 400 } : c));
+    const chutes = NET.dock.exit!.chutes;
+    const watch = (seconds: number, staying: string[]) => {
+      const before = new Map(staying.map((id) => [id, sprite(scene, id).x]));
+      for (let t = 0; t < seconds; t += 1 / 60) {
+        scene.update(1 / 60);
+        // The queue runs right to left: moving up is moving left, never back.
+        for (const id of staying) {
+          expect(sprite(scene, id).x).toBeLessThanOrEqual(before.get(id)! + 0.001);
+          before.set(id, sprite(scene, id).x);
+        }
+      }
+    };
+    crates = crates.map((c) => (c.id === 'B' ? { ...c, zone: 'working', zoneSince: 500 } : c));
     serve(scene, crates, 1100);
-    step(scene, 60, () => sprite(scene, 'A').path[0]?.track === NET.dock.recycle!.track);
-    expect(sprite(scene, 'A').path[0]?.track).toBe(NET.dock.recycle!.track);
-    let { x, y } = sprite(scene, 'A');
-    crates = crates.map((c) => (c.id === 'A' ? { ...c, zone: 'storage', zoneSince: 500 } : c));
+    expect(route(sprite(scene, 'B')).some((p) => p.track === chutes[1].track)).toBe(true);
+    watch(40, ['A', 'C', 'D']);
+    expect(sprite(scene, 'B').at.zone).toBe('working');
+    expect(['A', 'C', 'D'].map((id) => sprite(scene, id).x)).toEqual([spotX(0), spotX(1), spotX(2)]);
+
+    crates = crates.map((c) => (c.id === 'A' ? { ...c, zone: 'working', zoneSince: 600 } : c));
     serve(scene, crates, 1200);
-    let worst = 0;
-    for (let f = 0; f < 60 * 60; f++) {
-      scene.update(1 / 60);
-      const a = sprite(scene, 'A');
-      worst = Math.max(worst, Math.hypot(a.x - x, a.y - y));
-      ({ x, y } = a);
-    }
-    expect(worst).toBeLessThan(6);
+    expect(route(sprite(scene, 'A')).some((p) => p.track === chutes[0].track)).toBe(true);
+    watch(40, ['C', 'D']);
+    expect(['C', 'D'].map((id) => sprite(scene, id).x)).toEqual([spotX(0), spotX(1)]);
+  });
+
+  it('a crate sent further back in the queue goes down its chute and comes round to the back', () => {
+    const scene = new Scene();
+    let crates = [crate('A', 'dock', 100), crate('B', 'dock', 200), crate('C', 'dock', 300)];
+    serve(scene, crates, 1000);
+    // A /clear puts A at the back of the queue.
+    crates = crates.map((c) => (c.id === 'A' ? { ...c, zone: 'intake', zoneSince: 500 } : c));
+    serve(scene, crates, 1100);
+    expect(route(sprite(scene, 'A')).some((p) => p.track === NET.dock.exit!.chutes[0].track)).toBe(true);
+    step(scene, 60, () => ['A', 'B', 'C'].every((id) => !sprite(scene, id).path.length && !sprite(scene, id).next));
+    expect(['B', 'C', 'A'].map((id) => sprite(scene, id).x)).toEqual([spotX(0), spotX(1), spotX(2)]);
   });
 });
 
-describe('dock order', () => {
-  it('when a middle crate leaves, the queue keeps its order (everyone circulates, nobody overtakes)', () => {
+describe('arriving at the dock', () => {
+  it('crates resting between a crate and its spot, that belong behind it, step aside round the loop', () => {
     const scene = new Scene();
-    let crates = [crate('A', 'dock', 100), crate('B', 'dock', 200), crate('C', 'dock', 300)];
+    // The crate in storage is told first, but has to wait for the yard's crane; the one in the assembler nearest the
+    // hall's exit (the third: two others take the first two) is told next and gets to the dock first.
+    let crates = [crate('w1', 'working', 1), crate('w2', 'working', 2), crate('near', 'working', 3), crate('far', 'storage', 4)];
     serve(scene, crates, 1000);
-    crates = crates.map((c) => (c.id === 'B' ? { ...c, zone: 'working', zoneSince: 400 } : c));
-    serve(scene, crates, 1100);
-    step(scene, 60);
-    const internals = scene.inspect();
-    expect(internals.dockQueue).toEqual(['A', 'C']);
-    expect(sprite(scene, 'A').x).toBeLessThan(sprite(scene, 'C').x);
-  });
-
-  it('when the front crate leaves, the rest just move up', () => {
-    const scene = new Scene();
-    let crates = [crate('A', 'dock', 100), crate('B', 'dock', 200), crate('C', 'dock', 300)];
-    serve(scene, crates, 1000);
-    crates = crates.map((c) => (c.id === 'A' ? { ...c, zone: 'working', zoneSince: 400 } : c));
-    serve(scene, crates, 1100);
-    expect(recycles(sprite(scene, 'B'))).toBe(false);
-    expect(recycles(sprite(scene, 'C'))).toBe(false);
+    step(scene, 3);
+    const tell = (id: string, since: number) => (crates = crates.map((c) => (c.id === id ? { ...c, zone: 'dock' as const, zoneSince: since } : c)));
+    serve(scene, tell('far', 10), 2000);
+    serve(scene, tell('near', 11), 2001);
+    let steppedAside = false;
+    step(scene, 120, () => {
+      steppedAside ||= NET.dock.exit!.chutes.some((c) => route(sprite(scene, 'near')).some((p) => p.track === c.track));
+      return ['far', 'near'].every((id) => !sprite(scene, id).path.length && !sprite(scene, id).next);
+    });
+    expect(steppedAside).toBe(true);
+    expect([sprite(scene, 'far').x, sprite(scene, 'near').x]).toEqual([spotX(0), spotX(1)]);
   });
 });
 
 describe('crates never drive through each other', () => {
-  function overlapTest(seed: number, count = 12, every = 70) {
-    let r = seed;
-    const rnd = () => ((r = (r * 16807) % 2147483647) - 1) / 2147483646;
-    const zones: CrateView['zone'][] = ['working', 'dock', 'dock', 'alert', 'storage'];
-    const scene = new Scene();
-    const ids = Array.from({ length: count }, (_, i) => `c${i}`);
-    let crates = ids.map((id, i) => crate(id, zones[i % zones.length], i));
-    let clock = 1000;
-    serve(scene, crates, clock);
-    const internals = scene.inspect();
-    let worst = 0;
-    let worstPair = '';
-    let overlapFrames = 0;
-    let worstJump = 0;
-    const prev = new Map<string, { x: number; y: number }>();
-    // Pairs stacked in the same pile overlap by design until they have first moved apart.
-    const piled = new Set<string>();
-    for (let f = 0; f < 60 * 90; f++) {
-      if (f < 60 * 50 && f % every === 0) {
-        const pick = ids[Math.floor(rnd() * ids.length)];
-        clock += 1000;
-        crates = crates.map((c) => (c.id === pick ? { ...c, zone: zones[Math.floor(rnd() * zones.length)], zoneSince: clock } : c));
-        serve(scene, crates, clock);
-      }
-      scene.update(1 / 60);
-      // Nothing ever jumps: a frame's move is at most the fastest belt/crane/train speed allows.
-      for (const [id, sp] of internals.sprites) {
-        const before = prev.get(id);
-        if (before) worstJump = Math.max(worstJump, Math.hypot(sp.x - before.x, sp.y - before.y));
-        prev.set(id, { x: sp.x, y: sp.y });
-      }
-      const held = new Set(Object.values(internals.cranes).map((c) => c.holding));
-      const list = [...internals.sprites.entries()].filter(([id]) => !held.has(id));
-      for (let i = 0; i < list.length; i++) {
-        for (let j = i + 1; j < list.length; j++) {
-          const [ia, a] = list[i];
-          const [ib, b] = list[j];
-          const settled = (s: Sprite) => !s.path.length && !s.next;
-          const key = `${ia}/${ib}`;
-          const ox = Math.max(0, 118 - Math.abs(a.x - b.x));
-          const oy = Math.max(0, 56 - Math.abs(a.y - b.y));
-          const o = (ox * oy) / (118 * 56);
-          const sameSpot = a.at.zone === b.at.zone && a.at.slot === b.at.slot;
-          if (sameSpot && (settled(a) || settled(b))) piled.add(key);
-          if (o === 0) piled.delete(key);
-          if (piled.has(key)) continue;
-          if (o > 0.1) overlapFrames++;
-          if (o > worst) {
-            worst = o;
-            worstPair = `${ia}/${ib} at frame ${f}`;
-          }
-        }
-      }
-    }
-    const stuck = [...internals.sprites.entries()].filter(([, s]) => s.path.length || s.next).map(([id]) => id);
-    return { worst, worstPair, stuck, overlapFrames, worstJump };
-  }
-
   for (const seed of [7, 42, 1234]) {
-    it(`chaotic floor (seed ${seed}): a change every second never gridlocks, and nothing ever jumps`, () => {
-      const { stuck, worstJump } = overlapTest(seed);
+    it(`chaotic floor (seed ${seed}): a change every second never gridlocks, crates keep apart and ride their belts, nothing ever jumps`, () => {
+      // Crates stepping aside for one that arrived out of turn go round the loop (about 15s a lap): time to settle.
+      const { stuck, worstJump, overlapFrames, worstPair, misplaced, offBelt } = runFloor(seed, 12, 70, { seconds: 130 });
       expect(stuck).toEqual([]);
+      expect(misplaced).toEqual([]);
+      expect(overlapFrames, worstPair).toBe(0);
+      expect(offBelt).toBeUndefined();
       expect(worstJump).toBeLessThan(6);
-    });
+    }, 20_000);
 
     it(`realistic floor (seed ${seed}): 8 sessions, a change every 4s, crates keep apart`, () => {
-      const { worstPair, stuck, overlapFrames } = overlapTest(seed, 8, 240);
+      const { worstPair, stuck, overlapFrames, misplaced, offBelt } = runFloor(seed, 8, 240);
       expect(stuck).toEqual([]);
+      expect(misplaced).toEqual([]);
       expect(overlapFrames, worstPair).toBe(0);
-    });
+      expect(offBelt).toBeUndefined();
+    }, 20_000);
+  }
+
+  // Busy floors that once ended in a standoff: crane swaps at the freight station, a pile's bottom crate holding
+  // cells it no longer needed, a crate kept in the dock queue while it lapped the main loop.
+  for (const seed of [1, 22, 73]) {
+    it(`busy floor with archiving (seed ${seed}): 16 sessions never gridlock or drive through each other`, () => {
+      const { stuck, overlapFrames, worstPair, misplaced, offBelt } = runFloor(seed, 16, 60, { archive: true, seconds: 150 });
+      expect(stuck).toEqual([]);
+      expect(misplaced).toEqual([]);
+      expect(overlapFrames, worstPair).toBe(0);
+      expect(offBelt).toBeUndefined();
+    }, 30_000);
   }
 });
 
@@ -355,16 +345,22 @@ describe('piles', () => {
     const scene = new Scene();
     const cap = NET.storage.slots.length;
     const full = Array.from({ length: cap }, (_, i) => crate(`s${i}`, 'storage', i));
+    const others = Array.from({ length: cap - 1 }, (_, i) => crate(`o${i}`, 'working', 20 + i));
     const first = crate('first', 'dock', 1);
     const last = crate('last', 'dock', 1);
-    serve(scene, [...full, first, last], 1000);
+    serve(scene, [...full, ...others, first, last], 1000);
     const { sprites } = internals(scene);
-    const resting = () => [...sprites.values()].every((s) => s.settled !== undefined);
-    // "first" is placed on the pile first, even though its session's timestamp is the newer one.
-    serve(scene, [...full, { ...first, zone: 'storage', zoneSince: 60 }, last], 2000);
+    const resting = () => [...sprites.values()].every((s) => !s.path.length && !s.next);
+    const stored = (c: CrateView, since: number) => ({ ...c, zone: 'storage' as const, zoneSince: since });
+    // "first" is placed on spot 0's pile first, even though its session's timestamp is the newer one; the others fill
+    // the remaining spots' second layer, so "last" lands on spot 0 again.
+    serve(scene, [...full, ...others, stored(first, 60), last], 2000);
     step(scene, 120, resting);
-    serve(scene, [...full, { ...first, zone: 'storage', zoneSince: 60 }, { ...last, zone: 'storage', zoneSince: 10 }], 3000);
+    serve(scene, [...full, ...others.map((o) => stored(o, 30)), stored(first, 60), last], 3000);
+    step(scene, 300, resting);
+    serve(scene, [...full, ...others.map((o) => stored(o, 30)), stored(first, 60), stored(last, 10)], 4000);
     step(scene, 120, resting);
+    expect(sprites.get('last')!.at.slot).toBe(sprites.get('first')!.at.slot);
     expect(sprites.get('last')!.pileRank).toBe(0);
     const inFront = () => {
       const order = internals(scene).drawOrder().map(([id]) => id);

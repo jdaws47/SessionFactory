@@ -3,7 +3,7 @@
  * belts, machines, cranes and the operator. Everything here draws from its arguments only and keeps no scene state.
  */
 import { AWAITING_REPLY, type CrateView } from '../src/shared/types';
-import { ALL_TRACKS, type Track } from './belts';
+import { ALL_TRACKS, JUNCTIONS, type Track } from './belts';
 import { AREAS, type Area, H, MACHINE_H, MACHINE_W, OPERATOR, type Point, TRAIN_Y, W } from './layout';
 import type { Crane } from './crane';
 import { STACKS, TRAIN, WAREHOUSE_X } from './warehouse';
@@ -109,16 +109,55 @@ export function sectionKey(track: Track, section: number): string {
   return `${trackIds.get(track)}:${section}`;
 }
 
-export const sectionPaths = new Map<Track, Point[][]>();
+/** Half a belt's width: a branch is drawn from where it clears the belt it leaves to where it reaches the one it joins. */
+const HALF_BELT = 15;
 
-export function sectionPoints(track: Track): Point[][] {
-  let paths = sectionPaths.get(track);
-  if (!paths) {
-    paths = track.splits.length ? track.sections().map(([a, b]) => track.between(a, b)) : [track.closed ? [...track.pts, track.pts[0]] : track.pts];
-    sectionPaths.set(track, paths);
+/** The stretch of a belt that is drawn: not the ends lying on another belt at a junction (the block covers the join). */
+function shownRange(track: Track): [number, number] {
+  if (track.closed) return [0, track.total];
+  const clear = (s: number, main: Track) => {
+    const p = track.at(s);
+    const q = main.at(main.project(p));
+    return Math.hypot(q.x - p.x, q.y - p.y) >= HALF_BELT;
+  };
+  let s0 = 0;
+  let s1 = track.total;
+  for (const j of JUNCTIONS.filter((k) => k.branch === track)) {
+    if (j.kind === 'splitter') while (s0 < s1 && !clear(s0, j.main)) s0 += 0.5;
+    else while (s1 > s0 && !clear(s1, j.main)) s1 -= 0.5;
   }
-  return paths;
+  return [s0, s1];
 }
+
+interface Shown {
+  body: Point[];
+  /** Each section's drawn points and where along the belt they start. */
+  sections: { pts: Point[]; from: number }[];
+  /** One plate length for the whole belt, a whole number of plates long, so plates line up across its sections. */
+  period: number;
+}
+
+const shownCache = new Map<Track, Shown>();
+
+function shown(track: Track): Shown {
+  let out = shownCache.get(track);
+  if (out) return out;
+  const [s0, s1] = shownRange(track);
+  const body = track.closed ? [...track.pts, track.pts[0]] : track.between(s0, s1);
+  const sections = track.sections().map(([a, b]) => {
+    const from = Math.max(a, s0);
+    const to = Math.min(b, s1);
+    return { pts: to > from ? track.between(from, to) : [], from };
+  });
+  const len = s1 - s0;
+  out = { body, sections, period: len / Math.max(1, Math.round(len / PLATE)) };
+  shownCache.set(track, out);
+  return out;
+}
+
+/** A belt plate and the dark seam after it, in px along the belt. */
+const PLATE = 30;
+const SEAM = 4;
 
 export function strokePoints(ctx: CanvasRenderingContext2D, pts: Point[]): void {
   ctx.beginPath();
@@ -127,61 +166,55 @@ export function strokePoints(ctx: CanvasRenderingContext2D, pts: Point[]): void 
 }
 
 /**
- * Belt body, then plates with seams travelling in the belt's own direction, section by section.
- * Section joints are drawn as dark rollers across the belt. Later belts cover earlier ones at joins.
+ * Belt body, then plates with seams travelling in the belt's own direction, section by section. A plate's place
+ * depends only on how far along the belt it is and how far its section has run, so plates carry on unbroken across
+ * sections that have run together (the loop's, which always run), and any mismatch sits under a junction block.
  */
 export function drawBelt(ctx: CanvasRenderingContext2D, track: Track, travelled: (section: number) => number): void {
+  const { body, sections, period } = shown(track);
   ctx.save();
   ctx.lineJoin = 'round';
   ctx.lineCap = 'butt';
   ctx.strokeStyle = 'rgba(0,0,0,0.4)';
   ctx.lineWidth = 32;
   ctx.translate(0, 3);
-  strokeTrack(ctx, track);
+  strokePoints(ctx, body);
   ctx.restore();
   ctx.save();
   ctx.lineJoin = 'round';
   ctx.lineCap = 'butt';
   ctx.strokeStyle = C.rail;
   ctx.lineWidth = 30;
-  strokeTrack(ctx, track);
+  strokePoints(ctx, body);
   ctx.strokeStyle = C.railLight;
   ctx.lineWidth = 27;
-  strokeTrack(ctx, track);
+  strokePoints(ctx, body);
   ctx.strokeStyle = C.beltSurface;
   ctx.lineWidth = 22;
-  strokeTrack(ctx, track);
+  strokePoints(ctx, body);
   ctx.strokeStyle = C.section;
   ctx.lineWidth = 20;
-  ctx.setLineDash([26, 4]);
-  sectionPoints(track).forEach((pts, i) => {
-    ctx.lineDashOffset = -travelled(i);
+  ctx.setLineDash([period - SEAM, SEAM]);
+  sections.forEach(({ pts, from }, i) => {
+    if (pts.length < 2) return;
+    ctx.lineDashOffset = (from - travelled(i)) % period;
     strokePoints(ctx, pts);
   });
   ctx.setLineDash([]);
-  for (const split of track.splits) {
-    const p = track.at(split);
-    ctx.save();
-    ctx.translate(p.x, p.y);
-    ctx.rotate(p.angle);
-    squirclePath(ctx, -3, -14, 6, 28, 2);
-    ctx.fillStyle = '#0b0c0d';
-    ctx.fill();
-    ctx.restore();
-  }
   ctx.restore();
 }
 
-/** Splitter/merger block where a zone belt meets the main loop. */
-export function junction(ctx: CanvasRenderingContext2D, p: Point): void {
+/** The block where belts meet: a splitter (orange band) or a merger (amber band, two-tone inset). */
+export function junction(ctx: CanvasRenderingContext2D, p: Point, kind: 'splitter' | 'merger'): void {
   ctx.save();
   ctx.shadowColor = 'rgba(0,0,0,0.45)';
   ctx.shadowBlur = 6;
   ctx.shadowOffsetY = 2;
   fillSquircle(ctx, p.x - 17, p.y - 17, 34, 34, RADIUS.medium, '#3a3e45');
   ctx.restore();
-  fillSquircle(ctx, p.x - 17, p.y - 17, 34, 6, RADIUS.small, C.orange);
+  fillSquircle(ctx, p.x - 17, p.y - 17, 34, 6, RADIUS.small, kind === 'splitter' ? C.orange : C.amber);
   fillSquircle(ctx, p.x - 9, p.y - 6, 18, 14, RADIUS.small, '#1d1f23');
+  if (kind === 'merger') fillSquircle(ctx, p.x - 9, p.y + 1, 18, 7, RADIUS.small, '#2c3036');
 }
 
 export function drawOperator(ctx: CanvasRenderingContext2D, t: number): void {
@@ -539,7 +572,7 @@ export function plant(g: CanvasRenderingContext2D, x: number, y: number, rnd: ()
 }
 
 /** Title plates sit clear of the belts that enter each foundation. */
-export const TITLE_INSET: Partial<Record<Area | 'warehouse', number>> = { dock: 52, storage: 104 };
+export const TITLE_INSET: Partial<Record<Area | 'warehouse', number>> = { dock: 52 };
 
 export function foundation(g: CanvasRenderingContext2D, key: Area | 'warehouse', a: (typeof AREAS)[Area]): void {
   g.save();

@@ -58,7 +58,11 @@ web/
   scene.ts            Crate simulation (belts, piles, cranes, train, warehouse) and the scene's own draw passes
   paint.ts            Stateless painting: palette, drawing helpers, scenery, belts, machines, cranes, operator
   belts.ts            One-way belt network: clockwise loop; one belt per zone (loop → zone → loop); every slot is on a
-                      zone belt (dock/intake queues) or has its own in/out branch (assemblers, alert, storage). travel() routes
+                      zone belt (dock/intake queues) or has its own in/out branch (assemblers, alert, storage). travel() routes.
+                      Belts are one-way and never cross: they only meet at JUNCTIONS, found from the network (a belt
+                      starting partway along another is a splitter, one ending partway along another is a merger)
+  cells.ts            Belt interlocking: belts as cells, which cells conflict (crates on them would touch) and which are
+                      safe to stop on. scene.ts claims cells for every move
   shapes.ts           Squircle helpers; the canvas never draws true circles or ovals
   terminal.ts         xterm.js terminal attached to /ws/term/:slot
   ui.ts               Top bar, crate window (terminal or info), new-session dialog, warehouse, returned inbox
@@ -69,7 +73,14 @@ Factory terminals: the server starts `tmux new-session -e SF_SLOT=<slot>` in cle
 
 State flow: Claude hook → `hooks/emit-event` → `data/events/*.json` → `EventIngestor` → `Registry.ingest` → `applyEvent` → websocket broadcast → `Scene.setCrates`.
 
-Placement vs motion: the server decides where every crate goes (`placement.ts`, sent as `CrateView.placement`); the page only animates crates there and never picks a spot or an order. One exception remains until belts carry crates physically: the page still orders the loading dock by physical queue position.
+Motion (belt-locked physics): a crate moves only at belt speed, carried by its belt. Every belt is cut into sections at
+its junctions and nowhere else (turns stay within one belt, and no belt feeds straight into another); a section runs
+while it carries a moving crate, and every section of the main loop always runs. A crate only moves into belt cells it holds, and it takes every cell up to the next
+place it can stop without being in anyone's way, or none (railway-style interlocking, `cells.ts`). Cranes claim the
+belt cell they set a crate down on, and only start a job they can finish. Nothing eases through or gives way on a
+timer: when crates gridlock, fix the rule or the layout that let them.
+
+Placement vs motion: the server decides where every crate goes (`placement.ts`, sent as `CrateView.placement`); the page only animates crates there and never picks a spot or an order. The loading dock too, with conveyors only: crates queue on a dead-ended entrance belt and only ever move up it; in the gap ahead of every spot a splitter sends a chute down to a return lane back to the loop, so any crate leaves down its own spot's chute. Crates resting in the way of one that arrived out of turn step aside: down their chutes, round the loop, and back in behind it.
 
 Zones: `intake` (started, no prompt yet) → `working` (prompt / tool use) → `alert` (permission prompt, question, elicitation) → `dock` (turn finished) → `storage` (session ended or process gone). Archived crates leave the floor for the Warehouse. On the floor, `alert` has no area of its own: the crate stays in its assembler, which is drawn jammed (`placement.areaOf`).
 
@@ -80,7 +91,10 @@ Vitest, tests in `test/`. The state machine and registry are tested directly wit
 ```bash
 npm test
 npx vitest run test/machine.test.ts
+FUZZ=1 npx vitest run test/fuzz.test.ts   # long belt stress run (270 random floors, a few minutes); FROM/TO pick seeds
 ```
+
+The floor stress harness (`test/floor.ts`, `runFloor()`) backs both the scene's stress tests and the fuzz: no gridlock, no overlaps, no jumps, every crate settled on its server spot, and every crate carried by its belt section. Rerun the fuzz after any belt, cell or layout change.
 
 CI: `.github/workflows/test.yml` runs `npm ci`, the typecheck and the tests on every pull request (Node 22).
 

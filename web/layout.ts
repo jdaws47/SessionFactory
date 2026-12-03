@@ -1,5 +1,5 @@
 import type { Zone } from '../src/shared/types';
-import { FREIGHT, LANE_BOTTOM, LANE_TOP, NET, type Track, YARD } from './belts';
+import { DOCK_FRONT_X, FREIGHT, LANE_BOTTOM, LANE_TOP, NET, type Track, YARD } from './belts';
 
 /** Places on the floor. Sessions waiting on you stay in their assembler (it jams), so 'alert' has no area. */
 export type Area = Exclude<Zone, 'alert'> | 'freight';
@@ -33,8 +33,8 @@ export const HOPPER: Rect = { x: 85, y: 112, w: 120, h: 84 };
 export const MACHINE_W = 148;
 export const MACHINE_H = 76;
 export const TRAIN_Y = 688;
-/** The operator stands between the dock queue and its recycle belt, at the front. */
-export const OPERATOR: Point = { x: 221, y: 655 };
+/** The operator stands below the dock's return lane, under the front spot (clear of the entrance's turn down). */
+export const OPERATOR: Point = { x: DOCK_FRONT_X, y: 742 };
 
 export function inRect(p: Point, r: Rect): boolean {
   return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
@@ -73,7 +73,7 @@ function beltInside(track: Track, above: boolean): Rect[] {
 /** Everything drawn in each area (crates at their spots, machines, signs, cranes, props), as rectangles. */
 function contents(area: Area): Rect[] {
   const z = NET[area];
-  const above = area === 'intake' || area === 'working';
+  const above = area === 'intake' || area === 'working' || area === 'storage';
   const crates = z.slots.map((s) => around(s.pos, CRATE_W / 2, CRATE_H / 2));
   const belts = [...beltInside(z.track, above), ...z.slots.flatMap((s) => (s.kind === 'stub' ? [...beltInside(s.in, above), ...beltInside(s.out, above)] : []))];
   switch (area) {
@@ -89,7 +89,9 @@ function contents(area: Area): Rect[] {
       return [
         ...crates.map((r) => ({ ...r, y: r.y - 12, h: r.h + 12 })),
         ...belts,
-        ...(z.recycle ? beltInside(z.recycle.track, false) : []),
+        ...(z.exit ? [z.exit.track, ...z.exit.chutes.map((c) => c.track)].flatMap((t) => beltInside(t, false)) : []),
+        // Crates riding the return lane.
+        ...(z.exit ? [around({ x: z.exit.track.pts[0].x, y: z.exit.track.pts[0].y }, CRATE_W / 2, CRATE_H / 2)] : []),
         // Operator, workbench, retro computer and mug.
         { x: OPERATOR.x - 12, y: OPERATOR.y - 33, w: 112, h: 57 },
       ];

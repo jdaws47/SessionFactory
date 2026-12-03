@@ -1,7 +1,8 @@
 import type { CrateView } from '../src/shared/types';
-import { ALL_TRACKS, BELT_SPEED, FREIGHT, fromHopper, fromLoop, onwardFrom, HOPPER_DROP, JUNCTIONS, LOOP, NET, type SlotRef, travel, type Waypoint, YARD } from './belts';
+import { ALL_TRACKS, BELT_SPEED, FREIGHT, fromHopper, fromLoop, leaveDockFrom, onwardFrom, HOPPER_DROP, JUNCTIONS, LOOP, NET, type SlotRef, travel, type Waypoint, YARD } from './belts';
 import { AREAS, type Area, CRATE_H, CRATE_W, HOPPER, MACHINE_H, MACHINE_W, type Point, TRAIN_Y, W } from './layout';
 import { Crane } from './crane';
+import { CELL, cellNear, CELLS, CONFLICTS, REACH_X, REACH_Y, routeCells, SAFE } from './cells';
 import { Smoke } from './smoke';
 import { STACKS, Stacks, stackSpot, Train, TRAIN, WAREHOUSE_X, WORLD_W } from './warehouse';
 import { squircleAt, squirclePath } from './shapes';
@@ -39,19 +40,22 @@ export interface Sprite {
   wagonSlot?: number;
   pileRank: number;
   pileSize: number;
-  /** Order in which it came to rest where it is (undefined while moving): piles stack by it, last in on top. */
+  /** When it came to rest where it is, as a running count (undefined while moving or lifted). */
   settled?: number;
   /** Pile level a crate lowered by crane onto a factory pile lands at (set while the crane carries it). */
   dropLift?: number;
   /** Height in its pile as drawn (levels), easing towards its place so a crate is lifted onto the pile, not teleported. */
   lift?: number;
-  /** Seconds spent waiting for the way to clear; past PATIENCE the crate eases through rather than gridlock. */
+  /** Seconds spent waiting for the way to clear; the longest-waiting crates claim belt cells first. */
   waited?: number;
 }
 
 /** Seconds the train waits after its last crate is loaded (or unloaded) before setting off. */
 const TRAIN_DWELL = 1;
-const PATIENCE = 2.5;
+/** A crate held up this long (a full lap of the loop takes about 15s) is reported as a likely gridlock. */
+const GRIDLOCK_SECONDS = 60;
+/** The main loop's sections, every one always running. */
+const LOOP_SECTIONS = LOOP.sections().map((_, i) => sectionKey(LOOP, i));
 
 
 export class Scene {
@@ -64,15 +68,7 @@ export class Scene {
   private staticKey = '';
   /** How far each belt section has travelled (key "belt:section"); sections only advance while carrying something. */
   private beltOffset = new Map<string, number>();
-  private running = new Set<string>([sectionKey(LOOP, 0)]);
-  /** The storage yard's crane; it carries crates between the belt and the yard and parks at home. */
-  /** Physical order of crates on the dock belt, front first. */
-  /** Crates physically in the dock queue, front first in belt order. */
-  private dockQueue: string[] = [];
-  /** Crates going round the dock recycle loop: 'out' until they reach the recycle belt, then 'round'. */
-  private recycling = new Map<string, 'out' | 'round'>();
-  /** Crates told to leave while still riding the dock belt in: they settle first, then depart. */
-  private pendingLeave = new Set<string>();
+  private running = new Set<string>(LOOP_SECTIONS);
   private lastCrates: CrateView[] = [];
   private cranes = { storage: new Crane(YARD.home), freight: new Crane(FREIGHT.home) };
   readonly train = new Train();
@@ -99,87 +95,13 @@ export class Scene {
     this.relayout(first);
   }
 
-  /**
-   * Assigns every crate its spot for the current snapshot: zones, dock queue order, piles, archive trips. Runs when
-   * a snapshot arrives, and again at the end of a frame in which the dock queue changed physically (see update()).
-   */
+  /** Sends every crate to the spot and pile place the server gave it; archived crates go by train (see below). */
   private relayout(first = false): void {
     const crates = this.lastCrates;
-    const dockBelt = NET.dock.track;
-
-    const byZone = new Map<Area, CrateView[]>();
-    // Only crates still on the floor can be waiting to leave the dock; drop any that were archived or removed.
-    const onFloor = new Set(crates.filter((c) => !c.archived).map((c) => c.id));
-    for (const id of this.pendingLeave) if (!onFloor.has(id)) this.pendingLeave.delete(id);
     for (const c of crates) {
-      // Where a crate goes is the server's placement; archived crates go by train (see below).
-      if (c.archived || !c.placement || c.placement.area === 'warehouse') continue;
-      let area: Area = c.placement.area;
-      const existing = this.sprites.get(c.id);
-      // Already riding the dock belt in: it keeps its place until it has settled, then leaves (see update()).
-      const ridingIn = existing && existing.phase === 'floor' && existing.at.zone === 'dock' && existing.path[0]?.track === dockBelt;
-      if (area !== 'dock' && ridingIn) {
-        this.pendingLeave.add(c.id);
-        area = 'dock';
-      } else this.pendingLeave.delete(c.id);
-      byZone.set(area, [...(byZone.get(area) ?? []), c]);
-    }
-
-    const docked = [...(byZone.get('dock') ?? [])].sort((a, b) => a.zoneSince - b.zoneSince);
-    // A crate joins the dock queue when it physically rolls onto the dock belt (see update()), so the queue
-    // always matches the order crates sit on the belt. Crates still on their way are not in it yet.
-    const stillDocked = new Set(docked.map((c) => c.id));
-    this.dockQueue = this.dockQueue.filter((id) => {
-      if (stillDocked.has(id)) return true;
-      const s = this.sprites.get(id);
-      return !(s && s.path.findIndex((w) => w.track === dockBelt) > 0);
-    });
-    const onDock = (id: string) => {
-      const s = this.sprites.get(id);
-      if (!s) return first;
-      return s.phase === 'floor' && s.at.zone === 'dock' && (s.path[0]?.track === dockBelt || s.path[0]?.track === NET.dock.recycle?.track || (!s.path.length && !s.next));
-    };
-    // On the very first layout every docked crate is already in place; after that, crates join the queue only
-    // as they roll onto the dock belt (update()), and crates going round the recycle loop are out of it.
-    const joining = first ? docked.map((c) => c.id).filter((id) => !this.dockQueue.includes(id) && onDock(id)) : [];
-    // Everything in the queue sits on the main dock belt, so its order is simply belt position, front first.
-    const along = (id: string) => {
-      const sp = this.sprites.get(id);
-      return sp ? NET.dock.track.project(sp) : 0;
-    };
-    this.dockQueue.sort((a, b) => along(b) - along(a));
-    // The belt only exits past the front, so crates physically ahead of the rearmost departing crate must make
-    // way round the recycle loop. To keep the queue's order, the crates behind it follow them round too.
-    // Crates stacked in the same pile spot are not ahead of it; if nobody is ahead, the rest just move up.
-    const departing = this.dockQueue.filter((id) => !stillDocked.has(id));
-    const rearmost = departing.length ? Math.min(...departing.map(along)) : Infinity;
-    const ahead = this.dockQueue.some((id) => stillDocked.has(id) && along(id) > rearmost + 6);
-    const makeWay = ahead ? this.dockQueue.filter((id) => stillDocked.has(id)) : [];
-    const reordered = { loopers: makeWay };
-    this.dockQueue = [...this.dockQueue.filter((id) => stillDocked.has(id) && !makeWay.includes(id)), ...joining.filter((id) => !this.dockQueue.includes(id))];
-    for (const id of makeWay) this.recycling.set(id, 'out');
-    const loopers = new Set(reordered.loopers);
-
-    for (const [zone, list] of byZone) {
-      if (zone !== 'dock') {
-        // Spot and pile order are the server's.
-        for (const c of list) {
-          const p = c.placement!;
-          this.place(c, { zone, slot: p.slot }, first, p.rank, p.pileSize, loopers.has(c.id));
-        }
-        continue;
-      }
-      // The dock still lays itself out in physical queue order on the page (the server's dock order takes over once
-      // belts carry crates physically): spots by place in the queue, its back pile by arrival.
-      const assigned = this.dockSlots(list);
-      const piles = new Map<number, CrateView[]>();
-      for (const c of list) piles.set(assigned.get(c.id)!, [...(piles.get(assigned.get(c.id)!) ?? []), c]);
-      for (const [slot, pile] of piles) {
-        pile.sort((a, b) => this.stackingOrder(b, { zone, slot }) - this.stackingOrder(a, { zone, slot }) || b.zoneSince - a.zoneSince);
-        pile.forEach((c, rank) => this.place(c, { zone, slot }, first, rank, pile.length, loopers.has(c.id)));
-        // On the first layout everything is already in place: the pile's arrival order is its stacking order.
-        if (first) for (const c of [...pile].reverse()) this.sprites.get(c.id)!.settled = ++this.arrivals;
-      }
+      const p = c.placement;
+      if (c.archived || !p || p.area === 'warehouse') continue;
+      this.place(c, { zone: p.area, slot: p.slot }, first, p.rank, p.pileSize);
     }
 
     for (const [id, s] of this.sprites) {
@@ -191,6 +113,8 @@ export class Scene {
         this.gantryJobs.delete(id);
         this.train.cargo = this.train.cargo.filter((cid) => cid !== id);
         for (const crane of [...Object.values(this.cranes), this.gantry]) crane.cancel(id);
+        this.release(id);
+        this.release(`crane:${id}`);
       } else if (c.archived && s.phase === 'floor') {
         this.go(s, { zone: 'freight', slot: 0 });
         s.phase = 'toFreight';
@@ -222,18 +146,18 @@ export class Scene {
   inspect() {
     return {
       sprites: this.sprites,
-      dockQueue: this.dockQueue as readonly string[],
       gantryJobs: this.gantryJobs as ReadonlyMap<string, 'store' | 'fetch'>,
       cranes: this.cranes,
       gantry: this.gantry,
       drawOrder: () => this.drawOrder(),
       pileOffset: (s: Sprite) => this.pileOffset(s),
       covered: (s: Sprite) => this.covered(s),
+      beltOffset: this.beltOffset as ReadonlyMap<string, number>,
     };
   }
   /** A recalled crate's train has left the warehouse while you watched; follow it once it crosses the page edge. */
   private followHome = false;
-  /** Counts crates coming to rest, to order piles by arrival. */
+  /** Counts crates coming to rest (see Sprite.settled). */
   private arrivals = 0;
 
   panTo(where: 'factory' | 'warehouse'): void {
@@ -256,16 +180,7 @@ export class Scene {
     return w ? [...this.stacks.stacks[w.index]].reverse() : [id];
   }
 
-  /** Dock spots by place in the physical queue; crates still on their way head for the back for now. */
-  private dockSlots(list: CrateView[]): Map<string, number> {
-    const cap = NET.dock.slots.length;
-    const rank = new Map(this.dockQueue.map((id, i) => [id, i]));
-    const back = Math.min(this.dockQueue.length, cap - 1);
-    return new Map(list.map((c) => [c.id, rank.has(c.id) ? Math.min(rank.get(c.id)!, cap - 1) : back]));
-  }
-
-
-  private place(c: CrateView, to: SlotRef, instant: boolean, pileRank: number, pileSize: number, lap = false): void {
+  private place(c: CrateView, to: SlotRef, instant: boolean, pileRank: number, pileSize: number): void {
     let s = this.sprites.get(c.id);
     if (!s) {
       const pos = NET[to.zone].slots[to.slot].pos;
@@ -294,7 +209,7 @@ export class Scene {
     }
     s.pileRank = pileRank;
     s.pileSize = pileSize;
-    if (lap || s.at.zone !== to.zone || s.at.slot !== to.slot) this.go(s, to, lap);
+    if (s.at.zone !== to.zone || s.at.slot !== to.slot) this.go(s, to);
   }
 
   /** Sends a sprite to a slot along the belts, after finishing the trip it is already on. */
@@ -323,20 +238,6 @@ export class Scene {
     return n;
   }
 
-  /** Where a crate goes in its pile: crates at rest by when they arrived, anything still on its way on top. */
-  private stackingOrder(c: CrateView, pile: SlotRef): number {
-    const s = this.sprites.get(c.id);
-    const here = s && s.at.zone === pile.zone && s.at.slot === pile.slot;
-    return !here || s.path.length || s.next || this.heldBy(c.id) ? Infinity : (s.settled ?? Infinity);
-  }
-
-  /** Re-stacks the pile at a spot after a crate comes to rest in it, so the newest arrival is on top. */
-  private restack(at: SlotRef): void {
-    const pile = [...this.sprites.values()].filter((s) => s.phase === 'floor' && s.at.zone === at.zone && s.at.slot === at.slot);
-    pile.sort((a, b) => (b.settled ?? Infinity) - (a.settled ?? Infinity));
-    pile.forEach((s, rank) => Object.assign(s, { pileRank: rank, pileSize: pile.length }));
-  }
-
   /**
    * When a crate's remaining route rides the main loop past the turn-off for `to` before leaving the loop, the
    * route cut short at that turn-off. Undefined when the turn-off isn't ahead on this stretch of loop.
@@ -363,16 +264,44 @@ export class Scene {
     return undefined;
   }
 
-  private go(s: Sprite, to: SlotRef, lap = false): void {
+  private go(s: Sprite, to: SlotRef): void {
     const same = (a: SlotRef, b: SlotRef) => a.zone === b.zone && a.slot === b.slot;
-    // Riding along the dock belt and given a different spot further along it: just stop there instead.
+    const id = this.idOf(s);
+    // Waiting for a crane to lift it: the job is called off first. If the crane is already at it (or holding it), the
+    // lift goes ahead and the crate sets off from where it is put down.
+    const waitingFor = s.path[0]?.crane;
+    if (this.heldBy(id) || (waitingFor && !this.craneFor(waitingFor).cancel(id))) {
+      s.next = same(s.currentTo, to) ? undefined : { path: travel(s.currentTo, to), to };
+      s.at = to;
+      return;
+    }
+    if (waitingFor) this.release(`crane:${id}`);
+    // Waiting at a yard's pickup to be lifted in, and given another spot in the same yard: lifted to that one instead.
+    const yardSpot = NET[to.zone].slots[to.slot];
+    if (waitingFor && waitingFor === to.zone && s.currentTo.zone === to.zone && yardSpot.kind === 'crane' && s.path.length === 1) {
+      s.path = [{ ...yardSpot.pos, crane: to.zone }];
+      s.next = undefined;
+      s.currentTo = to;
+      s.at = to;
+      return;
+    }
     const dockBelt = NET.dock.track;
     const here = dockBelt.project(s);
-    const onDockBelt = Math.hypot(dockBelt.at(here).x - s.x, dockBelt.at(here).y - s.y) < 2 && s.path[0]?.track !== NET.dock.recycle?.track;
-    if (s.currentTo.zone === 'dock' && to.zone === 'dock' && !lap && onDockBelt && (s.path.length || s.next)) {
+    const onDockBelt = Math.hypot(dockBelt.at(here).x - s.x, dockBelt.at(here).y - s.y) < 2;
+    // On the dock's entrance and given another dock spot: it rides up to it. One sent further back goes down a chute
+    // (its own spot's, or the next splitter ahead of it) and comes round to the back of the queue: belts only run forward.
+    if (to.zone === 'dock' && onDockBelt && s.currentTo.zone === 'dock') {
       const spot = NET.dock.slots[to.slot];
-      if (spot.kind === 'track' && spot.s >= here) {
-        s.path = [...dockBelt.between(here, spot.s).map((p) => ({ x: p.x, y: p.y, track: dockBelt })), spot.pos];
+      const at = NET.dock.slots.findIndex((q) => Math.hypot(q.pos.x - s.x, q.pos.y - s.y) < 1);
+      if (spot.kind === 'track') {
+        s.path =
+          at === to.slot
+            ? []
+            : spot.s >= here
+              ? [...dockBelt.between(here, spot.s).map((p) => ({ x: p.x, y: p.y, track: dockBelt })), spot.pos]
+              : at >= 0
+                ? travel({ zone: 'dock', slot: at }, to)
+                : leaveDockFrom(here, to);
         s.next = undefined;
         s.currentTo = to;
         s.at = to;
@@ -384,7 +313,8 @@ export class Scene {
     const hop = craneAt >= 0 ? s.path[craneAt] : undefined;
     const into = NET[s.currentTo.zone].slots[s.currentTo.slot];
     const onward = hop && into.kind === 'crane' ? onwardFrom(s.currentTo.zone, into.pickupS, to) : [];
-    if (hop && into.kind === 'crane' && hop.x === into.pos.x && hop.y === into.pos.y && joins(s, s.path.slice(0, craneAt), onward) && this.craneFor(s.currentTo.zone).cancel(this.idOf(s))) {
+    if (hop && into.kind === 'crane' && hop.x === into.pos.x && hop.y === into.pos.y && joins(s, s.path.slice(0, craneAt), onward) && this.craneFor(s.currentTo.zone).cancel(id)) {
+      this.release(`crane:${id}`);
       s.path = [...s.path.slice(0, craneAt), ...onward];
       s.dropLift = undefined;
       if (!away(s)) s.wagonSlot = undefined;
@@ -393,8 +323,20 @@ export class Scene {
       s.at = to;
       return;
     }
+    // Sent to another spot in the zone it is on its way to, and not in that zone yet: it turns in for the new spot.
+    const zoneBelt = NET[to.zone].track;
+    const turnIn = s.currentTo.zone === to.zone && s.currentTo.slot !== to.slot ? s.path.findIndex((w, i) => i > 0 && w.track === zoneBelt && s.path[i - 1].track === LOOP) : -1;
+    const fresh = turnIn > 0 ? fromLoop(NET[to.zone].entryLoopS, to) : [];
+    if (turnIn > 0 && joins(s, s.path.slice(0, turnIn), fresh)) {
+      s.path = [...s.path.slice(0, turnIn), ...fresh];
+      s.next = undefined;
+      s.currentTo = to;
+      s.at = to;
+      return;
+    }
     // Still riding the loop towards another zone, and the new zone's turn-off is coming up first: take it.
-    const early = s.currentTo.zone !== to.zone ? this.turnOffAhead(s, to) : undefined;
+    // (Also when only the spot changed: the trip to the old spot would have to pass the new one's pile.)
+    const early = s.currentTo.zone !== to.zone || s.currentTo.slot !== to.slot ? this.turnOffAhead(s, to) : undefined;
     if (early) {
       s.path = early;
       s.next = undefined;
@@ -403,7 +345,7 @@ export class Scene {
       return;
     }
     // Heading for the dock from the main loop and not in yet: carry on round the loop instead of entering. (A crate
-    // already in the dock, e.g. going round its recycle loop, never qualifies: it finishes its trip first.)
+    // already in the dock never qualifies: it finishes its trip first.)
     const entry = s.currentTo.zone === 'dock' && to.zone !== 'dock' ? s.path.findIndex((w) => w.track === NET.dock.track) : -1;
     const dockEntry = entry > 0 && s.path[entry - 1].track === LOOP ? entry : -1;
     const turnRound = dockEntry > 0 ? fromLoop(NET.dock.entryLoopS, to) : [];
@@ -415,96 +357,179 @@ export class Scene {
       return;
     }
     if (!s.path.length && !s.next) {
-      s.path = travel(s.currentTo, to, lap);
+      s.path = travel(s.currentTo, to);
       s.currentTo = to;
     } else {
-      s.next = same(s.currentTo, to) && !lap ? undefined : { path: travel(s.currentTo, to, lap), to };
+      s.next = same(s.currentTo, to) ? undefined : { path: travel(s.currentTo, to), to };
     }
     s.at = to;
   }
 
-  /**
-   * Crates that must wait this frame because another crate is in the way a short distance along their route
-   * (merges, catching up, joining a queue). Crates in the same pile and crates on a crane never block. When two
-   * crates block each other, a fixed order lets exactly one go, so nothing waits forever.
-   */
-  /** Crates held back by a crane's reserved set-down spot: those never ease through (see update()). */
-  private craneBlocked = new Set<string>();
+  /** Belt cells each crate holds (see cells.ts). A crane holds the cell it will set a crate down on as `crane:<id>`. */
+  private claims = new Map<string, Set<number>>();
+  /** Why each crate could not move on the last frame (the crates or cranes holding the cells it needs), for debugging. */
+  lastBlockers = new Map<string, Set<string>>();
 
-  private blockedCrates(): Set<string> {
-    const LOOK = 30;
-    const STEP = 6;
-    const held = new Set(Object.values(this.cranes).map((c) => c.holding));
-    const moving = (s: Sprite) => s.path.length > 0 || !!s.next;
-    const rect = (x: number, y: number) => ({ x: x - CRATE_W / 2 + 3, y: y - CRATE_H / 2 + 3, w: CRATE_W - 6, h: CRATE_H - 6 });
-    const hits = (a: ReturnType<typeof rect>, b: ReturnType<typeof rect>) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
-    const solid = [...this.sprites.entries()].filter(([id, s]) => !held.has(id) && !away(s));
-    // Spots a crane is going to set a crate down on count as occupied for everyone else.
-    const reserved = Object.values(this.cranes).flatMap((c) => c.reserved);
-    const blockers = new Map<string, Set<string>>();
-    for (const [id, s] of solid) {
-      if (!moving(s)) continue;
-      const path = s.path.length ? s.path : s.next!.path;
-      if (path[0]?.crane) continue;
-      // Points a little way along the route, never past where this trip ends.
-      const probes: { x: number; y: number }[] = [];
-      let from = { x: s.x, y: s.y };
-      let left = LOOK;
-      for (const p of path) {
-        const d = Math.hypot(p.x - from.x, p.y - from.y);
-        for (let t = STEP; t <= Math.min(d, left); t += STEP) probes.push({ x: from.x + ((p.x - from.x) * t) / d, y: from.y + ((p.y - from.y) * t) / d });
-        left -= d;
-        if (left <= 0 || p.crane) break;
-        from = p;
-      }
-      const here = rect(s.x, s.y);
-      for (const [oid, o] of solid) {
-        if (oid === id) continue;
-        const other = rect(o.x, o.y);
-        // Stationary crates already touching this one are its pile-mates (or the spot it is leaving).
-        if (!moving(o) && hits(here, other)) continue;
-        if (!moving(o) && o.at.zone === s.at.zone && o.at.slot === s.at.slot) continue;
-        if (probes.some((q) => hits(rect(q.x, q.y), other))) blockers.set(id, (blockers.get(id) ?? new Set()).add(oid));
-      }
-      for (const r of reserved) {
-        if (r.id === id) continue;
-        const spot = rect(r.to.x, r.to.y);
-        // Held back if it would move (further) onto the spot; a crate already on it and moving away is let go.
-        const gap = (p: Point) => Math.hypot(p.x - r.to.x, p.y - r.to.y);
-        if (probes.some((q) => hits(rect(q.x, q.y), spot) && gap(q) < gap(s))) blockers.set(id, (blockers.get(id) ?? new Set()).add(`crane:${r.id}`));
-      }
+  /** The belt cell under a crate standing on a belt (not held by a crane, not in the wagon or warehouse). */
+  private occupiedCell(id: string, s: Sprite): number | undefined {
+    if (away(s) || this.heldBy(id)) return undefined;
+    if (s.path.length && !s.path[0].crane) {
+      const cell = routeCells(s, s.path, undefined, () => true)[0]?.cell;
+      // Not on the belt yet (still dropping down the hopper's chute): it stands on no cell.
+      if (cell !== undefined) return Math.hypot(CELLS[cell].x - s.x, CELLS[cell].y - s.y) <= CELL ? cell : undefined;
     }
-    const blocked = new Set<string>();
-    this.craneBlocked = new Set([...blockers].filter(([, by]) => [...by].some((b) => b.startsWith('crane:'))).map(([id]) => id));
-    for (const [id, by] of blockers) {
-      if ([...by].some((oid) => !(blockers.get(oid)?.has(id) && id < oid))) blocked.add(id);
-    }
-    return blocked;
+    return cellNear(s);
   }
 
-  /** A crate riding the dock belt towards a stale spot is pointed at its current spot, if that is ahead of it. */
-  private retargetOnDockBelt(id: string, s: Sprite): void {
-    if (s.at.zone !== 'dock' || s.currentTo.zone !== 'dock' || (s.currentTo.slot === s.at.slot && !s.next) || this.recycling.has(id)) return;
-    const belt = NET.dock.track;
-    const here = belt.project(s);
-    const q = belt.at(here);
-    const spot = NET.dock.slots[s.at.slot];
-    if (Math.hypot(q.x - s.x, q.y - s.y) > 2 || spot.kind !== 'track' || spot.s < here || (!s.path.length && !s.next)) return;
-    s.path = [...belt.between(here, spot.s).map((p) => ({ x: p.x, y: p.y, track: belt })), spot.pos];
-    s.next = undefined;
-    s.currentTo = s.at;
+  /** The cell each crate stands on this frame (see owners()). */
+  private standing = new Map<string, number>();
+
+  /** Who holds each cell: crates standing on it, crates and cranes that have claimed it. */
+  private owners(): Map<number, Set<string>> {
+    const owners = new Map<number, Set<string>>();
+    const add = (cell: number, who: string) => owners.set(cell, (owners.get(cell) ?? new Set()).add(who));
+    this.standing = new Map();
+    for (const [id, s] of this.sprites) {
+      const c = this.occupiedCell(id, s);
+      if (c === undefined) continue;
+      this.standing.set(id, c);
+      add(c, id);
+    }
+    for (const [who, cells] of this.claims) for (const c of cells) add(c, who);
+    return owners;
+  }
+
+  /**
+   * Whether `who` may hold `cell`: nobody else stands on or holds a conflicting cell. Crates resting on the spot a
+   * crate is heading for are its pile (it lands on top). A crate already touching another may always move away
+   * from where that one stands, even from the bottom of a pile: the belt pulls it out and the crates above drop down.
+   */
+  private cellFree(cell: number, who: string, owners: Map<number, Set<string>>): boolean {
+    // A crane claims for the crate it carries: that crate's pile is its pile too.
+    const me = this.sprites.get(who.startsWith('crane:') ? who.slice(6) : who);
+    const mine = (o: string) => o === who || o === `crane:${who}` || `crane:${o}` === who;
+    for (const c of CONFLICTS[cell]) {
+      for (const o of owners.get(c) ?? []) {
+        if (mine(o)) continue;
+        const other = this.sprites.get(o);
+        if (me && other && !this.heldBy(o)) {
+          const resting = !other.path.length && !other.next;
+          if (resting && other.phase === 'floor' && other.at.zone === me.currentTo.zone && other.at.slot === me.currentTo.slot) continue;
+          // Touching as cells see it (the same reach as their conflicts), so no gap between "in the way" and "touching".
+          const touching = Math.abs(other.x - me.x) < REACH_X && Math.abs(other.y - me.y) < REACH_Y;
+          // ...only moving away from it, never further into it.
+          // (A cell stands for anywhere within half a cell of its centre, so its centre may lie a little behind.)
+          const away = Math.hypot(CELLS[cell].x - other.x, CELLS[cell].y - other.y) >= Math.hypot(me.x - other.x, me.y - other.y) - CELL / 2;
+          if (touching && away && !who.startsWith('crane:') && this.standing.get(o) === c) continue;
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Claims cells for every moving crate and returns how far each may move this frame. A crate takes every cell up
+   * to the next safe cell (or the end of its trip) at once, or none; it keeps the cells it already holds ahead of
+   * it and gives up the rest. Crates that have waited longest go first.
+   */
+  private claimCells(budget: number): Map<string, number> {
+    // Crates at rest, on a crane, or off the floor hold nothing: only where they stand counts.
+    for (const id of [...this.claims.keys()]) {
+      const s = this.sprites.get(id);
+      if (id.startsWith('crane:')) {
+        if (!this.sprites.has(id.slice(6))) this.claims.delete(id);
+      } else if (!s || (!s.path.length && !s.next) || away(s) || this.heldBy(id)) this.claims.delete(id);
+    }
+    const owners = this.owners();
+    const allowed = new Map<string, number>();
+    this.lastBlockers = new Map();
+    const moving = [...this.sprites.entries()].filter(([id, s]) => (s.path.length || s.next) && !away(s) && !this.heldBy(id));
+    moving.sort((a, b) => (b[1].waited ?? 0) - (a[1].waited ?? 0) || a[0].localeCompare(b[0]));
+    for (const [id, s] of moving) {
+      const cells = routeCells(s, s.path, s.next?.path, (c) => c.dist > budget && SAFE[c.cell]);
+      const held = this.claims.get(id) ?? new Set<number>();
+      if (!cells.length) {
+        // Nothing on a belt ahead (a crane hop): it waits for the crane.
+        this.release(id, owners);
+        continue;
+      }
+      let t = cells.findIndex((c, k) => k > 0 && c.dist > budget && SAFE[c.cell]);
+      if (t < 0) t = cells.length - 1;
+      const need = cells.slice(0, t + 1);
+      const blockers = new Set<string>();
+      // Cells it already holds are checked again too: one it took to land on a pile stops being free for it once
+      // the pile starts to leave, or once it is sent on to another spot.
+      for (const [i, { cell }] of need.entries()) {
+        if ((i === 0 && held.has(cell)) || this.cellFree(cell, id, owners)) continue;
+        for (const c of CONFLICTS[cell]) for (const o of owners.get(c) ?? []) if (o !== id) blockers.add(o);
+        break;
+      }
+      let keep: { cell: number; dist: number }[];
+      if (!blockers.size) {
+        keep = need;
+        allowed.set(id, t === cells.length - 1 ? Infinity : need[need.length - 1].dist);
+      } else {
+        this.lastBlockers.set(id, blockers);
+        // Only what it already holds, in order from where it stands (the cell under it counts as held; a crate not
+        // on the belt yet holds nothing until it is granted the way on).
+        const mine = (cell: number, i: number) => (i === 0 && this.standing.get(id) === cell) || (held.has(cell) && this.cellFree(cell, id, owners));
+        const k = need.findIndex(({ cell }, i) => !mine(cell, i));
+        keep = k < 0 ? need : need.slice(0, k);
+        allowed.set(id, keep.length > 1 ? keep[keep.length - 1].dist : 0);
+      }
+      this.release(id, owners);
+      const mine = new Set(keep.map((c) => c.cell));
+      this.claims.set(id, mine);
+      for (const c of mine) owners.set(c, (owners.get(c) ?? new Set()).add(id));
+    }
+    return allowed;
+  }
+
+  /** Drops every cell a crate (or crane job) has claimed. */
+  private release(who: string, owners?: Map<number, Set<string>>): void {
+    for (const c of this.claims.get(who) ?? []) owners?.get(c)?.delete(who);
+    this.claims.delete(who);
+  }
+
+  /**
+   * The dock's entrance only moves crates up, so a crate can find crates that belong behind it resting between it and
+   * the spot it is heading for (it reached the dock after them, or came back from the warehouse). Those crates step
+   * aside: down their chutes, once round the loop, and back in behind it.
+   */
+  private stepAside(): void {
+    const dockBelt = NET.dock.track;
+    for (const [id, s] of this.sprites) {
+      if ((s.phase !== 'floor' && s.phase !== 'toFreight') || s.currentTo.zone !== 'dock' || !s.path.length) continue;
+      // (It may still be on the loop: the way it needs runs through the queue.)
+      if (!s.path.some((w) => w.track === dockBelt)) continue;
+      for (const o of this.lastBlockers.get(id) ?? []) {
+        const os = this.sprites.get(o);
+        if (!os || os.path.length || os.next || os.phase !== 'floor' || os.at.zone !== 'dock' || os.at.slot <= s.currentTo.slot) continue;
+        const spot = NET.dock.slots.findIndex((q) => Math.hypot(q.pos.x - os.x, q.pos.y - os.y) < 1);
+        if (spot < 0) continue;
+        os.path = travel({ zone: 'dock', slot: spot }, os.at, true);
+        os.currentTo = os.at;
+      }
+    }
   }
 
   update(dt: number): void {
-    for (const [id, s] of this.sprites) this.retargetOnDockBelt(id, s);
-    const blocked = this.blockedCrates();
+    this.stepAside();
+    const allowed = this.claimCells(BELT_SPEED * dt);
+    const blocked = new Set([...allowed].filter(([, d]) => d <= 0).map(([id]) => id));
     for (const [id, s] of this.sprites) {
-      if (!blocked.has(id)) s.waited = 0;
-      // Patience settles stand-offs between crates; a spot a crane is about to set a crate on is never eased into,
-      // or the crane would hover over it forever while the crate waits for that same crane.
-      else if ((s.waited = (s.waited ?? 0) + dt) > PATIENCE && !this.craneBlocked.has(id)) blocked.delete(id);
+      const was = s.waited ?? 0;
+      s.waited = blocked.has(id) ? was + dt : 0;
+      // Nothing times out a standoff, so a long one is reported once, with what it waits on.
+      if (was < GRIDLOCK_SECONDS && s.waited >= GRIDLOCK_SECONDS) {
+        const on = [...(this.lastBlockers.get(id) ?? [])].map((o) => `${this.crates.get(o)?.label ?? o} (${o})`);
+        console.warn(`Session Factory: ${this.crates.get(id)?.label ?? id} (${id}) has waited ${GRIDLOCK_SECONDS}s on ${on.join(', ') || 'nothing it can name'}: a gridlock?`);
+      }
     }
-    this.running = new Set([sectionKey(LOOP, 0)]);
+    // A belt section runs while it carries a crate that is moving; every section of the main loop always runs. Crates only move at
+    // belt speed, and only where they hold the way (see claimCells), so the belt is what carries them.
+    this.running = new Set(LOOP_SECTIONS);
     for (const [id, s] of this.sprites) {
       if ((!s.path.length && !s.next) || blocked.has(id)) continue;
       const target = s.path[0] ?? s.next?.path[0];
@@ -514,7 +539,8 @@ export class Scene {
     for (const k of this.running) this.beltOffset.set(k, (this.beltOffset.get(k) ?? 0) + BELT_SPEED * dt);
 
     for (const [id, s] of this.sprites) {
-      let budget = blocked.has(id) ? 0 : BELT_SPEED * dt;
+      const was = { x: s.x, y: s.y };
+      let budget = Math.min(BELT_SPEED * dt, allowed.get(id) ?? Infinity);
       while (budget > 0 && (s.path.length || s.next)) {
         if (!s.path.length && s.next) {
           s.path = s.next.path;
@@ -547,10 +573,9 @@ export class Scene {
       const lift = s.lift ?? level;
       s.lift = Math.abs(level - lift) <= dt * 8 ? level : lift + Math.sign(level - lift) * dt * 8;
       const resting = !s.path.length && !s.next && !this.heldBy(id);
-      if (!resting) s.settled = undefined;
-      else if (s.settled === undefined) {
+      if (this.heldBy(id) || s.x !== was.x || s.y !== was.y) s.settled = undefined;
+      else if (resting && s.settled === undefined) {
         s.settled = ++this.arrivals;
-        if (s.phase === 'floor' && s.at.zone === 'dock') this.restack(s.at);
       }
       if (s.phase === 'toFreight' && !s.path.length && !s.next && !this.heldBy(id) && this.train.atFactory) {
         // Lowered into the wagon: it is cargo now (and no longer part of any factory pile).
@@ -568,6 +593,7 @@ export class Scene {
         if (s) Object.assign(s, { x: p.x, y: p.y });
       },
       done: (id: string) => {
+        this.release(`crane:${id}`);
         const s = this.sprites.get(id);
         // Lifted out of the wagon: its place there is free again.
         if (s && s.phase === 'floor' && s.wagonSlot !== undefined) s.wagonSlot = undefined;
@@ -578,17 +604,30 @@ export class Scene {
         if (s?.path[0]?.crane) s.path.shift();
       },
       free: (to: Point, except: string) => {
+        // Setting a crate down on a belt: the crane claims that belt cell first, like a crate riding onto it would.
+        const cell = cellNear(to);
+        if (cell !== undefined) {
+          const who = `crane:${except}`;
+          if (this.claims.get(who)?.has(cell)) return true;
+          const owners = this.owners();
+          if (!this.cellFree(cell, who, owners)) return false;
+          this.claims.set(who, new Set([cell]));
+          return true;
+        }
         const me = this.sprites.get(except);
-        const mine = me?.at;
+        const mine = me?.currentTo;
         // A crate lowered onto a pile aims at the pile's top; what has to be clear is the pile's own spot.
         const at = me?.dropLift !== undefined && me.path[0] ? me.path[0] : to;
         return ![...this.sprites.entries()].some(([oid, o]) => {
           if (oid === except || this.heldBy(oid) || away(o)) return false;
-          // A crate on its way along a belt is held back from a reserved spot; only one sitting there is in the way.
+          // (Belt spots are claimed above.) A crate passing by on a belt is not in the way; only one sitting there is.
           if ((o.path.length || o.next) && !o.path[0]?.crane) return false;
           // Crates already stacked in the same pile spot (or the wagon) don't stop the crane adding another.
-          const intoWagon = me?.wagonSlot !== undefined && me.phase === 'toFreight';
-          const pileMate = (mine && !o.path.length && !o.next && o.at.zone === mine.zone && o.at.slot === mine.slot) || (intoWagon && o.wagonSlot !== undefined);
+          // Set down in the wagon (where it is put, not why: a crate brought back mid-lift still lands there first).
+          const intoWagon = Math.abs(to.x - FREIGHT.wagon.x) < TRAIN.wagonW / 2 && Math.abs(to.y - FREIGHT.wagon.y) < CRATE_H;
+          // Anything standing in the wagon is part of its pile, including a crate waiting there to be lifted out.
+          const inWagon = o.wagonSlot !== undefined || (Math.abs(o.x - FREIGHT.wagon.x) < TRAIN.wagonW / 2 && Math.abs(o.y - FREIGHT.wagon.y) < CRATE_H / 2);
+          const pileMate = (mine && !o.path.length && !o.next && o.at.zone === mine.zone && o.at.slot === mine.slot) || (intoWagon && inWagon);
           return !pileMate && Math.abs(o.x - at.x) < CRATE_W - 6 && Math.abs(o.y - at.y) < CRATE_H - 6;
         });
       },
@@ -597,29 +636,6 @@ export class Scene {
     this.updateWarehouse(dt);
     const gap = this.camTarget - this.camX;
     this.camX = Math.abs(gap) < 0.5 ? this.camTarget : this.camX + gap * Math.min(1, dt * 5);
-
-    // Crates rolling onto the dock belt join the back of the queue now, in the order they physically arrive.
-    let joined = false;
-    for (const [id, s] of this.sprites) {
-      const belt = s.path[0]?.track;
-      let lap = this.recycling.get(id);
-      // Marked as going round, but a reroute took the recycle loop out of its route: it isn't going round any more.
-      if (lap === 'out' && ![...s.path, ...(s.next?.path ?? [])].some((w) => w.track === NET.dock.recycle?.track)) {
-        this.recycling.delete(id);
-        lap = undefined;
-      }
-      if (lap === 'out' && belt === NET.dock.recycle?.track) this.recycling.set(id, 'round');
-      const settledHere = !s.path.length && !s.next;
-      if (lap === 'out' || s.phase !== 'floor' || s.at.zone !== 'dock' || !(belt === NET.dock.track || settledHere) || this.dockQueue.includes(id)) continue;
-      this.recycling.delete(id);
-      this.dockQueue.push(id);
-      joined = true;
-    }
-    const settled = joined || [...this.pendingLeave].some((id) => {
-      const s = this.sprites.get(id);
-      return !s || (!s.path.length && !s.next);
-    });
-    if (settled) this.relayout();
   }
 
   private idOf(sprite: Sprite): string {
@@ -633,7 +649,9 @@ export class Scene {
 
   /** The crane currently holding this crate, if any. */
   private heldBy(id: string): Crane | undefined {
-    return [...Object.values(this.cranes), this.gantry].find((c) => c.holding === id);
+    const { storage, freight } = this.cranes;
+    for (const crane of [storage, freight, this.gantry]) if (crane.holding === id) return crane;
+    return undefined;
   }
 
   /**
@@ -668,9 +686,16 @@ export class Scene {
       // lifted out (its crane hop is done).
       const lifting = [...this.sprites.values()].some((s) => !away(s) && s.path[0]?.crane === 'freight' && Math.hypot(s.x - FREIGHT.wagon.x, s.y - FREIGHT.wagon.y) < 30);
       const top = [...train.cargo].reverse().find((cid) => this.sprites.get(cid)?.homeward);
-      // It comes out over the transfer point, so a crate waiting there to go into the wagon goes in first.
+      // It comes out over the transfer point, so a crate waiting there to go into the wagon goes in first. Deciding to
+      // unload claims the transfer point for the crane straight away, so nothing rides onto it meanwhile.
       const transferBusy = [...this.sprites.values()].some((s) => !away(s) && Math.hypot(s.x - FREIGHT.transfer.x, s.y - FREIGHT.transfer.y) < CRATE_H);
-      for (const id of lifting || transferBusy || !top ? [] : [top]) {
+      const claimTransfer = (id: string) => {
+        const cell = cellNear(FREIGHT.transfer)!;
+        if (!this.cellFree(cell, `crane:${id}`, this.owners())) return false;
+        this.claims.set(`crane:${id}`, new Set([cell]));
+        return true;
+      };
+      for (const id of lifting || transferBusy || !top || !claimTransfer(top) ? [] : [top]) {
         // Home: the freight crane lifts it out of the wagon onto the belt, and it heads for its spot.
         const s = this.sprites.get(id)!;
         // It keeps its wagon place until the crane has lifted it out, so nothing is set down on it meanwhile.
@@ -807,7 +832,7 @@ export class Scene {
     ctx.save();
     ctx.translate(-this.camX, 0);
     for (const track of ALL_TRACKS) drawBelt(ctx, track, (i) => this.beltOffset.get(sectionKey(track, i)) ?? 0);
-    for (const j of JUNCTIONS) junction(ctx, j);
+    for (const j of JUNCTIONS) junction(ctx, j.at, j.kind);
     this.drawHopper(ctx, opts.terminals);
     this.drawTrain(ctx, t);
     drawOperator(ctx, t);
