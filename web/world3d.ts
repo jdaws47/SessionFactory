@@ -6,7 +6,7 @@
 import * as THREE from 'three';
 import { ALL_TRACKS, HOPPER_DROP, JUNCTIONS, NET } from './belts';
 import { type Area, AREAS, H, HOPPER, OPERATOR, type Point, type Rect, W } from './layout';
-import { fillSquircle, RADIUS } from './paint';
+import { C, fillSquircle, RADIUS } from './paint';
 import { laid } from './laid';
 import { meshOf, model } from './models';
 import { HOPPER_FALL, type SceneView, type ViewCrate } from './scene';
@@ -155,8 +155,14 @@ interface CraneRig {
 
 interface Machine {
   body: THREE.Object3D;
+  /** The body and everything on its roof: they light up together and are clicked as one. */
+  parts: THREE.Object3D[];
+  /** The beacons' lenses, lit by the machine's state. */
   lamps: THREE.Mesh[];
-  cog: THREE.Object3D;
+  /** The press hanging inside: the parts of the kit's piston that slide (its rod and the plate on it). */
+  press: THREE.Object3D[];
+  /** Two meshing gears on the side wall: the second turns the other way, half a tooth on. */
+  cogs: [THREE.Object3D, THREE.Object3D];
 }
 
 export class World3D {
@@ -182,12 +188,15 @@ export class World3D {
   private occluders: THREE.Object3D[] = [];
   private floorTiles?: THREE.Object3D;
   private groundMesh?: THREE.Object3D;
-  /** Machine lamps: grey when off, bright yellow while working, red blinking when jammed, orange when it only awaits your reply. */
+  /**
+   * Machine lamps: grey when off, pale lavender while working; when the machine needs you, the colour of the
+   * assembly hall's badge for it: red blinking when jammed, yellow when it only awaits your reply.
+   */
   private readonly lamps = {
     off: mat('#8a8a96'),
-    working: mat(KIT.amber, { emissive: KIT.amber, emissiveIntensity: 1.6 }),
-    jammed: mat(KIT.red, { emissive: KIT.red, emissiveIntensity: 1.4 }),
-    asked: mat('#f97316', { emissive: '#f97316', emissiveIntensity: 1.2 }),
+    working: mat('#c4bfff', { emissive: '#b3adf5', emissiveIntensity: 0.6 }),
+    jammed: mat(C.alert, { emissive: C.alert, emissiveIntensity: 1.2 }),
+    asked: mat(C.awaiting, { emissive: C.awaiting, emissiveIntensity: 1.2 }),
   };
 
   constructor(canvas: HTMLCanvasElement | OffscreenCanvas, opts: { preserveDrawingBuffer?: boolean } = {}) {
@@ -414,29 +423,71 @@ export class World3D {
 
   /**
    * Each assembler is the kit's machine, big, straddling its belt: crates ride in one end of its tunnel and out the
-   * other. The whole machine is the crate's to click while it is inside (see pick). Status lamps and a cog that turns
-   * while it works sit on the roof. Each machine has its own materials so it can light up on hover and selection.
+   * other. The whole machine is the crate's to click while it is inside (see pick). Status beacons and a chimney
+   * (its smoke is drawn by the overlay) sit on the roof. Each machine has its own materials so it can light up on hover and selection.
    */
   private machinesBuild(): void {
     for (const slot of NET.working.slots) {
       const body = put(model('machine-window'), slot.pos);
       body.scale.setScalar(MACHINE);
-      body.traverse((o) => {
-        if (o instanceof THREE.Mesh) o.material = (o.material as THREE.MeshStandardMaterial).clone();
-      });
       this.scene.add(body);
-      // Two lamps on the roof's front corners, where they show from the camera.
-      const lamps = [-1, 1].map((side) => {
-        const lamp = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.3, 0.34), this.lamps.off);
-        lamp.position.set(X(slot.pos.x) + side * 0.75, MACHINE_TOP + 0.15, Z(slot.pos.y) + 0.85);
-        this.scene.add(lamp);
-        return lamp;
-      });
-      const cog = put(model('cog-a'), slot.pos, MACHINE_TOP + 0.12);
-      cog.scale.setScalar(0.7);
-      this.scene.add(cog);
-      this.machines.push({ body, lamps, cog });
+      const on = (d: { x: number; z: number }) => ({ x: slot.pos.x + d.x * S, y: slot.pos.y + d.z * S });
+      const beacons = ROOF.beacons.map((d) => this.beacon(on(d)));
+      const lamps = beacons.map((b) => b.lens);
+      const chimney = put(model('piston-thin-round'), on(ROOF.chimney), ROOF.chimney.y);
+      chimney.scale.set(ROOF.chimney.width, ROOF.chimney.height, ROOF.chimney.width);
+      this.scene.add(chimney);
+      // The press hangs upside down from the ceiling inside, over the crate, where the window shows it.
+      const press = put(model('piston-round'), slot.pos, INSIDE.ceiling);
+      press.rotation.x = Math.PI;
+      press.scale.set(INSIDE.press, 1, INSIDE.press);
+      this.scene.add(press);
+      const cogs = WALL_COGS.map((d) => {
+        const cog = put(model('cog-a'), { x: slot.pos.x + d.x * S, y: slot.pos.y + WALL_COGS_Z * S }, d.y);
+        cog.rotation.x = Math.PI / 2;
+        cog.scale.setScalar(WALL_COG);
+        this.scene.add(cog);
+        return cog;
+      }) as [THREE.Object3D, THREE.Object3D];
+      cogs[1].rotation.y = COG_MESH;
+      const parts = [body, chimney, press, ...cogs, ...beacons.map((b) => b.post)];
+      // Materials of its own, so it lights up alone (the lenses keep the shared lamp materials).
+      for (const part of parts)
+        part.traverse((o) => {
+          if (o instanceof THREE.Mesh && !lamps.includes(o)) o.material = (o.material as THREE.MeshStandardMaterial).clone();
+        });
+      const slide = ['arm', 'top'].map((name) => press.getObjectByName(name)!);
+      this.machines.push({ body, parts, lamps, press: slide, cogs });
     }
+  }
+
+  /**
+   * The kit's warning light on its post. Its lens is split off into a mesh of its own, so it can be lit in the
+   * machine's colour (the post keeps the kit's texture).
+   */
+  private beacon(p: Point): { post: THREE.Object3D; lens: THREE.Mesh } {
+    const b = put(model('warning-orange'), p, ROOF.edge);
+    b.scale.setScalar(ROOF.beacon);
+    let lens: THREE.Mesh | undefined;
+    b.traverse((o) => {
+      if (!(o instanceof THREE.Mesh) || lens) return;
+      const src = o.geometry.index ? o.geometry.toNonIndexed() : o.geometry.clone();
+      const pos = src.getAttribute('position');
+      const post: number[] = [];
+      const glass: number[] = [];
+      for (let v = 0; v < pos.count; v += 3) {
+        const y = (pos.getY(v) + pos.getY(v + 1) + pos.getY(v + 2)) / 3;
+        (y > LENS_FROM ? glass : post).push(v, v + 1, v + 2);
+      }
+      o.geometry = subset(src, post);
+      lens = new THREE.Mesh(subset(src, glass), this.lamps.off);
+      lens.position.copy(o.position);
+      lens.quaternion.copy(o.quaternion);
+      lens.scale.copy(o.scale);
+      o.parent!.add(lens);
+    });
+    this.scene.add(b);
+    return { post: b, lens: lens! };
   }
 
   /**
@@ -701,13 +752,13 @@ export class World3D {
     const view = this.lastView;
     if (!view) return null;
     this.raycaster.setFromCamera(new THREE.Vector2((screen.x / W) * 2 - 1, 1 - (screen.y / H) * 2), this.camera);
-    const hits = this.raycaster.intersectObjects([...this.crates.values(), ...this.machines.map((m) => m.body)].filter((o) => o.visible && o.userData.pickable !== false), true);
+    const hits = this.raycaster.intersectObjects([...this.crates.values(), ...this.machines.flatMap((m) => m.parts)].filter((o) => o.visible && o.userData.pickable !== false), true);
     for (const h of hits) {
       let o: THREE.Object3D | null = h.object;
-      while (o && !this.crateMeshes.has(o) && !this.machines.some((m) => m.body === o)) o = o.parent;
+      while (o && !this.crateMeshes.has(o) && !this.machines.some((m) => m.parts.includes(o!))) o = o.parent;
       if (!o) continue;
       if (this.crateMeshes.has(o)) return this.crateMeshes.get(o)!;
-      const inside = view.machines[this.machines.findIndex((m) => m.body === o)]?.crate;
+      const inside = view.machines[this.machines.findIndex((m) => m.parts.includes(o!))]?.crate;
       if (inside) return inside.id;
     }
     let best: { id: string; d: number } | null = null;
@@ -853,17 +904,48 @@ export class World3D {
       // The machine stands for the crate inside it: it lights up when that crate is pointed at or selected.
       const id = state.crate?.id;
       const glow = id && id === opts.selected ? 0.4 : id && id === opts.hover ? 0.22 : 0;
-      m.body.traverse((o) => {
-        if (!(o instanceof THREE.Mesh)) return;
+      for (const part of m.parts) part.traverse((o) => {
+        if (!(o instanceof THREE.Mesh) || m.lamps.includes(o)) return;
         const material = o.material as THREE.MeshStandardMaterial;
         material.emissive.set(id === opts.selected ? KIT.amber : '#ffffff');
         material.emissiveIntensity = glow;
       });
       const lamp = state.mode === 'idle' ? this.lamps.off : state.mode === 'working' ? this.lamps.working : state.asked ? this.lamps.asked : Math.floor(t / 400) % 2 ? this.lamps.jammed : this.lamps.off;
       for (const l of m.lamps) l.material = lamp;
-      if (state.mode === 'working') m.cog.rotation.y = -t / 500;
-      else if (state.mode === 'jammed' && !state.asked) m.cog.rotation.y = Math.sin(t / 60) * 0.08;
+      this.workOn(m, i, state, t);
     });
+  }
+
+  /**
+   * A working machine works on its crate in a loop of its own: the press stamps down on it, then the crate is lifted a
+   * little and turned a quarter turn, while the gears on the wall turn. Jammed (on a prompt), the press sticks halfway,
+   * the crate jolts and the gears shudder; one awaiting your reply, or idle, stands still.
+   */
+  private workOn(m: Machine, i: number, state: SceneView['machines'][number], t: number): void {
+    const secs = t / 1000 + i * 0.9;
+    const k = (secs % WORK.cycle) / WORK.cycle;
+    const ease = (u: number) => u * u * (3 - 2 * u);
+    const band = (from: number, to: number) => Math.max(0, Math.min(1, (k - from) / (to - from)));
+    const working = state.mode === 'working';
+    const stuck = state.mode === 'jammed' && !state.asked;
+    const stamp = working ? ease(band(0, 0.15)) - ease(band(0.25, 0.4)) : stuck ? 0.5 + Math.sin(t / 40) * 0.04 : 0;
+    for (const p of m.press) p.position.y = stamp * INSIDE.reach;
+    const turn = working ? -t / 600 : stuck ? Math.sin(t / 60) * 0.08 : undefined;
+    if (turn !== undefined) {
+      m.cogs[0].rotation.y = turn;
+      m.cogs[1].rotation.y = COG_MESH - turn;
+    }
+    const crate = state.crate && this.crates.get(state.crate.id);
+    const at = state.pos;
+    if (!crate || Math.abs(crate.position.x - X(at.x)) > 0.05 || Math.abs(crate.position.z - Z(at.y)) > 0.05) return;
+    if (working) {
+      const v = band(0.5, 0.85);
+      crate.position.y += Math.sin(Math.PI * v) * WORK.lift;
+      crate.rotation.y = (Math.floor(secs / WORK.cycle) + ease(v)) * (Math.PI / 2);
+    } else if (stuck) {
+      crate.position.x += Math.sin(t / 37) * 0.03;
+      crate.rotation.z = Math.sin(t / 53) * 0.04;
+    }
   }
 
   private updateCranes(view: SceneView): void {
@@ -888,6 +970,50 @@ export class World3D {
 /** Assemblers are the kit's machine at this scale: its tunnel clears a crate, its roof is MACHINE_TOP high. */
 const MACHINE = 1.9;
 export const MACHINE_TOP = 1.29 * MACHINE;
+/**
+ * On an assembler's roof, offsets from its centre (world units; +z faces the camera): a short chimney standing on the
+ * hatch on the kit model's roof (centred 0.16, -0.285 and 1.27 up in its own units; the kit's thin round piston,
+ * upright) and two warning beacons in a row along the roof's edge over the end crates go in at (-x, which faces the
+ * camera), standing on the roof (about 1.22 up there, in the model's units), at this scale. The pair sits a little
+ * forward of the belt's line: the roof's front curves down toward the camera and its back curves away, so the end
+ * looks longer at the front, and a pair centred on the belt looks pushed back.
+ */
+const ROOF = {
+  chimney: { x: 0.16 * MACHINE, z: -0.285 * MACHINE, y: 1.27 * MACHINE, width: 0.9, height: 0.6 },
+  beacon: 0.75,
+  beacons: [
+    { x: -0.95, z: -0.48 },
+    { x: -0.95, z: 0.72 },
+  ],
+  edge: 1.22 * MACHINE,
+};
+/**
+ * Inside an assembler: the ceiling (the kit model's roof is 1.207 up inside), the press's width (the kit's round
+ * piston, hung upside down at full height) and how far its rod slides down to stamp on the crate on the belt below.
+ */
+const INSIDE = { ceiling: 1.207 * MACHINE, press: 0.5, reach: 1.207 * MACHINE - 1 - (0.4 * BELT_SQUASH + LEVEL) };
+/** A working machine's loop (s), and how high it lifts the crate to turn it. */
+const WORK = { cycle: 2.6, lift: 0.12 };
+/**
+ * Two meshing gears (the kit's cog-a, 8 teeth: tips 0.507 and roots 0.398 out, so they sit tips-to-roots apart) one
+ * above the other on the strip of side wall left of the window, standing out from the wall (the kit model's side is
+ * 0.75 out), at this scale.
+ */
+const WALL_COG = 0.55;
+const WALL_COGS_Z = 0.75 * MACHINE + 0.15 * WALL_COG;
+const WALL_COGS = [
+  { x: -0.88, y: 1.5 },
+  { x: -0.88, y: 1.5 - (0.507 + 0.398) * WALL_COG - 0.01 },
+];
+/** The second gear's turn at rest: half a tooth (of 8) on, so its gap meets the first gear's tooth. */
+const COG_MESH = Math.PI / 8;
+/** The warning light's lens: everything above this height of the kit model. */
+const LENS_FROM = 0.93;
+
+/** Where an assembler's smoke comes out: the top of its chimney. */
+export function chimneyTop(pos: Point): { at: Point; height: number } {
+  return { at: { x: pos.x + ROOF.chimney.x * S, y: pos.y + ROOF.chimney.z * S }, height: ROOF.chimney.y + ROOF.chimney.height };
+}
 /** Seam spacing along a belt, px. */
 const SEAM = 30;
 /** The belt surface of the kit's conveyor-sides is 0.3 up, before the belts are flattened. */

@@ -9,7 +9,7 @@ import type { SceneView, ViewCrate } from './scene';
 import { squirclePath } from './shapes';
 import { Smoke } from './smoke';
 import { STACKS } from './warehouse';
-import { MACHINE_TOP, type FloorPlate, LEVEL, WALLED, World3D } from './world3d';
+import { chimneyTop, MACHINE_TOP, type FloorPlate, LEVEL, WALLED, World3D } from './world3d';
 
 const TITLES: Record<Area, string> = { intake: 'INTAKE', working: 'ASSEMBLY HALL', storage: 'STORAGE', dock: 'LOADING DOCK', freight: 'FREIGHT' };
 const TAG_FONT = '700 10px system-ui, sans-serif';
@@ -52,7 +52,8 @@ export class Overlay {
     const pan = { x: c.x - o.x, y: c.y - o.y };
     const at = (p: { x: number; y: number }) => ({ x: p.x + pan.x, y: p.y + pan.y });
     view.machines.forEach((m, i) => {
-      const stack = world.toScreen(m.pos, MACHINE_TOP + 0.3);
+      const top = chimneyTop(m.pos);
+      const stack = world.toScreen(top.at, top.height);
       this.smoke.source(`stack-${i}`, at(stack), m.mode === 'working', 'stack');
       // Blocked machines belch; one simply awaiting your reply sits quiet.
       this.smoke.source(`belch-${i}`, at(stack), m.mode === 'jammed' && !m.asked, 'belch');

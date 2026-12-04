@@ -18,10 +18,13 @@ export const MODEL_NAMES = [
   'machine-window',
   'pipe-glass-large-long',
   'pipe-large-long',
+  'piston-round',
+  'piston-thin-round',
   'screen-small',
   'structure-corner-outer',
   'structure-wall',
   'structure-yellow-tall',
+  'warning-orange',
 ] as const;
 export type ModelName = (typeof MODEL_NAMES)[number];
 
