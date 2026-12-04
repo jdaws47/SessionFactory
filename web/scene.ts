@@ -89,7 +89,7 @@ export interface Sprite {
 }
 
 /** Seconds a new crate takes to fall into the hopper and come out onto the intake belt under it. */
-export const HOPPER_FALL = 1.4;
+export const HOPPER_FALL = 2.9;
 /** Seconds the train waits after its last crate is loaded (or unloaded) before setting off. */
 const TRAIN_DWELL = 1;
 /** A crate held up this long (a full lap of the loop takes about 20s) is reported as a likely gridlock. */

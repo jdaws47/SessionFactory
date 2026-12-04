@@ -9,7 +9,7 @@ import { type Area, AREAS, H, HOPPER, OPERATOR, type Point, type Rect, W } from 
 import { fillSquircle, RADIUS } from './paint';
 import { laid } from './laid';
 import { meshOf, model } from './models';
-import type { SceneView, ViewCrate } from './scene';
+import { HOPPER_FALL, type SceneView, type ViewCrate } from './scene';
 import { SPOTS, STACKS, TRAIN, WAREHOUSE_X, WORLD_W } from './warehouse';
 
 /** Floor px per world unit: one conveyor piece is one unit wide, as a belt is 30px. */
@@ -450,7 +450,7 @@ export class World3D {
     this.scene.add(h);
     for (const side of [-1, 1]) {
       const leg = put(model('structure-yellow-tall'), { x: c.x + side * HOPPER_LEG, y: c.y });
-      leg.scale.y = (HOPPER_RAISE + 0.4) / 2;
+      leg.scale.y = (HOPPER_RAISE + RIM.top * HOPPER_SCALE) / 2;
       this.scene.add(leg);
     }
     const len = HOPPER_DROP.y - HOPPER.y;
@@ -791,11 +791,22 @@ export class World3D {
       o.position.add(mid).sub(mid.clone().applyEuler(o.rotation));
     };
     if (c.falling > 0) {
-      const u = Math.min(1, (1 - c.falling) / FALL_SHARE);
-      const mouth = HOPPER_RAISE + HOPPER_SCALE * 0.7;
-      o.visible = u < 1;
-      o.position.set(X(c.x), mouth + (FALL_FROM - mouth) * (1 - u * u), Z(c.y));
-      spin((1 - u) * 7, (1 - u) * 3, (1 - u) * 5);
+      const secs = (1 - c.falling) * HOPPER_FALL;
+      if (secs < FALL.air) {
+        // Tumbling through the air at a turn of its own, from rest and gathering speed, into the mouth.
+        const u = secs / FALL.air;
+        const mouth = HOPPER_RAISE + HOPPER_SCALE * 0.7;
+        const r = tumbleOf(c.id);
+        o.position.set(X(c.x), mouth + (FALL_FROM - mouth) * (1 - u * u), Z(c.y));
+        spin(r[0] + r[3] * secs, r[1] + r[4] * secs, r[2] + r[5] * secs);
+      } else if (secs < HOPPER_FALL - FALL.out) {
+        // A moment inside, out of sight.
+        o.visible = false;
+      } else {
+        // Out of the bottom of the funnel, upright, onto the belt.
+        const u = (secs - (HOPPER_FALL - FALL.out)) / FALL.out;
+        o.position.set(X(c.x), HOPPER_RAISE + (BELT_TOP - HOPPER_RAISE) * u * u, Z(c.y));
+      }
       return;
     }
     const base = World3D.crateBase(c);
@@ -879,13 +890,32 @@ export const MACHINE_TOP = 1.29 * MACHINE;
 const SEAM = 30;
 /** The belt surface of the kit's conveyor-sides is 0.3 up, before the belts are flattened. */
 const SEAM_Y = 0.3 * BELT_SQUASH + 0.005;
-/** The hopper stands this high on its legs (world units), at this scale, its legs this far (px) either side of the belt. */
+/**
+ * The hopper stands this high (world units), at this scale, on legs bolted to its sides: flat against the band
+ * round the kit model (RIM.half out from its centre, up to RIM.top). A leg frame's posts are RIM.post thick each side.
+ */
 const HOPPER_RAISE = 1.1;
 const HOPPER_SCALE = 1.6;
-const HOPPER_LEG = 31;
-/** A new crate falls from this high (above the top of the view) and takes this share of its time in the hopper to reach the mouth. */
+const RIM = { half: 0.56, top: 0.76, post: 0.15 };
+const HOPPER_LEG = (RIM.half * HOPPER_SCALE + RIM.post) * S;
+/**
+ * A new crate falls from rest from this high (just above the top of the view). Of its time in the hopper
+ * (HOPPER_FALL) it spends this long (s) in the air and this long dropping out of the bottom; it waits inside between.
+ */
 const FALL_FROM = 16;
-const FALL_SHARE = 0.65;
+const FALL = { air: 1.8, out: 0.3 };
+
+/** A crate's own tumble as it falls, the same every frame: starting angles, then turn rates (rad/s), about x, y and z. */
+function tumbleOf(id: string): number[] {
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619);
+  const next = () => {
+    h = Math.imul(h ^ (h >>> 15), 2246822507) ^ Math.imul(h ^ (h >>> 13), 3266489909);
+    return ((h >>> 0) % 10000) / 10000;
+  };
+  const rate = (lo: number, hi: number) => (lo + (hi - lo) * next()) * (next() < 0.5 ? -1 : 1);
+  return [next() * 6.28, next() * 6.28, next() * 6.28, rate(3, 7), rate(1, 3), rate(3, 7)];
+}
 /** The freight tube: the kit's glass pipe at this scale (its bore clears a crate turning over in it). */
 const TUBE = 1.8;
 /** Half the belt at each freight stop, px; the tube runs between the two. */
