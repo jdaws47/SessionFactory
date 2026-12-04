@@ -33,7 +33,7 @@ describe('belt interlocking', () => {
   });
 
   it('a crate waiting to merge waits clear of the belt it joins: the last cell before every merger is not safe', () => {
-    for (const j of JUNCTIONS.filter((k) => k.kind === 'merger')) expect(SAFE[cellAt(j.branch, j.branch.total - CELL)]).toBe(false);
+    for (const b of JUNCTIONS.flatMap((j) => j.branches.filter((k) => k.kind === 'merger'))) expect(SAFE[cellAt(b.track, b.track.total - CELL)]).toBe(false);
   });
 
   it('a crate can stop on the loop away from its junctions', () => {

@@ -83,7 +83,7 @@ describe('belt network', () => {
     const { JUNCTIONS } = await import('../web/belts');
     const belt = NET.dock.track;
     const xs = NET.dock.slots.map((q) => q.pos.x).sort((a, b) => a - b);
-    const splitters = JUNCTIONS.filter((j) => j.kind === 'splitter' && j.main === belt).map((j) => j.at.x).sort((a, b) => a - b);
+    const splitters = JUNCTIONS.filter((j) => j.main === belt && j.branches.some((b) => b.kind === 'splitter')).map((j) => j.at.x).sort((a, b) => a - b);
     // One in the gap ahead of every spot but the front (the entrance turns down there instead), clear of the crates
     // parked either side of it (118px wide; the block is 34px).
     expect(splitters).toHaveLength(xs.length - 1);
@@ -101,9 +101,29 @@ describe('belt network', () => {
     expect(belt.splits).toHaveLength(splitters.length);
   });
 
+  it('belts meeting at one point meet at one junction, of at most four belts: the main belt and a branch either side', async () => {
+    const { JUNCTIONS } = await import('../web/belts');
+    for (const [i, j] of JUNCTIONS.entries()) {
+      expect(JUNCTIONS.slice(i + 1).filter((k) => Math.hypot(k.at.x - j.at.x, k.at.y - j.at.y) < 1)).toEqual([]);
+      expect(j.branches.length).toBeLessThanOrEqual(2);
+      // Two branches leave or join on opposite sides of the main belt.
+      if (j.branches.length === 2) {
+        // Which side of the main belt a branch's leg lies, just off the junction.
+        const side = ({ kind, track: t }: (typeof j.branches)[number]) => {
+          const p = t.at(kind === 'splitter' ? 40 : t.total - 40);
+          const s = j.main.project(j.at);
+          const d = j.main.at(s + 1);
+          const o = j.main.at(s);
+          return Math.sign((d.x - o.x) * (p.y - o.y) - (d.y - o.y) * (p.x - o.x));
+        };
+        expect(side(j.branches[0])).toBe(-side(j.branches[1]));
+      }
+    }
+  });
+
   it('a belt is drawn under the belt it merges into, so its end never shows on top of it', async () => {
     const { ALL_TRACKS, JUNCTIONS } = await import('../web/belts');
-    for (const j of JUNCTIONS.filter((k) => k.kind === 'merger')) expect(ALL_TRACKS.indexOf(j.branch)).toBeLessThan(ALL_TRACKS.indexOf(j.main));
+    for (const j of JUNCTIONS) for (const b of j.branches) if (b.kind === 'merger') expect(ALL_TRACKS.indexOf(b.track)).toBeLessThan(ALL_TRACKS.indexOf(j.main));
   });
 
   it('no belt feeds straight into another: one only ends where the next starts inside a machine', () => {
@@ -146,13 +166,13 @@ describe('belt network', () => {
       for (const b of ALL_TRACKS) {
         if (a === b || joined(a, b)) continue;
         // The junctions either of them branches at: close to one of those, they are turning off, joining, or sharing it.
-        const at = JUNCTIONS.filter((j) => j.branch === a || j.branch === b).map((j) => j.at);
+        const at = JUNCTIONS.filter((j) => j.branches.some((k) => k.track === a || k.track === b)).map((j) => j.at);
         for (let s = 0; s <= a.total; s += 4) {
           const p = a.at(s);
           const q = b.at(b.project(p));
           if (Math.hypot(p.x - q.x, p.y - q.y) >= BELT) continue;
           // Both running along the belt one of them joins (an exit merging just before the next entry splits off).
-          const mains = JUNCTIONS.filter((j) => j.branch === a || j.branch === b).map((j) => j.main);
+          const mains = JUNCTIONS.filter((j) => j.branches.some((k) => k.track === a || k.track === b)).map((j) => j.main);
           if (mains.some((m) => {
             const r = m.at(m.project(p));
             return Math.hypot(r.x - p.x, r.y - p.y) < 2;

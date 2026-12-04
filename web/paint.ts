@@ -122,8 +122,8 @@ function shownRange(track: Track): [number, number] {
   };
   let s0 = 0;
   let s1 = track.total;
-  for (const j of JUNCTIONS.filter((k) => k.branch === track)) {
-    if (j.kind === 'splitter') while (s0 < s1 && !clear(s0, j.main)) s0 += 0.5;
+  for (const j of JUNCTIONS) for (const b of j.branches.filter((k) => k.track === track)) {
+    if (b.kind === 'splitter') while (s0 < s1 && !clear(s0, j.main)) s0 += 0.5;
     else while (s1 > s0 && !clear(s1, j.main)) s1 -= 0.5;
   }
   return [s0, s1];
