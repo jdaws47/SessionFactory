@@ -821,10 +821,12 @@ export class World3D {
     const x = c.x - this.trainDir * c.level * TUBE_GAP * k;
     const float = (TUBE * 0.5 - LEVEL / 2) + Math.sin(x / 40 + c.level * 2) * 0.08;
     o.position.set(X(x), base + (float - base) * k, Z(c.y) + Z(TRAIN.wagonY - c.y) * k);
-    // A whole number of slow tumbles from mouth to mouth, so a crate is upright again at either end.
-    const rolls = Math.max(1, Math.round((to - from) / (TUBE_ROLL * 2 * Math.PI)));
-    // End over end (its front and back ends rising and dipping), with a little sway and roll.
-    spin(k * Math.sin(x / 70 + c.level) * 0.35, k * Math.sin(x / 90 + c.level) * 0.3, -this.trainDir * ((x - from) / (to - from)) * rolls * 2 * Math.PI);
+    // Flips and rolls are whole turns from mouth to mouth, and the wiggle and the turn about the vertical fade out at
+    // the mouths, so a crate is upright and square again at either end.
+    const ride = tubeRideOf(c.id);
+    const u = (x - from) / (to - from);
+    const wave = (w: { size: number; every: number; at: number }) => k * w.size * Math.sin(x / w.every + w.at);
+    spin(ride.roll * u * 2 * Math.PI + wave(ride.sway), k * ride.yaw * u, -this.trainDir * ride.flip * u * 2 * Math.PI + wave(ride.rock));
   }
 
   private updateSeams(view: SceneView): void {
@@ -905,16 +907,38 @@ const HOPPER_LEG = (RIM.half * HOPPER_SCALE + RIM.post) * S;
 const FALL_FROM = 16;
 const FALL = { air: 1.8, out: 0.3 };
 
-/** A crate's own tumble as it falls, the same every frame: starting angles, then turn rates (rad/s), about x, y and z. */
-function tumbleOf(id: string): number[] {
+/** Random numbers in [0, 1) seeded from a string: the same crate gets the same ones every frame. */
+function seeded(key: string): () => number {
   let h = 2166136261;
-  for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619);
-  const next = () => {
+  for (let i = 0; i < key.length; i++) h = Math.imul(h ^ key.charCodeAt(i), 16777619);
+  return () => {
     h = Math.imul(h ^ (h >>> 15), 2246822507) ^ Math.imul(h ^ (h >>> 13), 3266489909);
     return ((h >>> 0) % 10000) / 10000;
   };
+}
+
+/** A crate's own tumble as it falls: starting angles, then turn rates (rad/s), about x, y and z. */
+function tumbleOf(id: string): number[] {
+  const next = seeded(id);
   const rate = (lo: number, hi: number) => (lo + (hi - lo) * next()) * (next() < 0.5 ? -1 : 1);
   return [next() * 6.28, next() * 6.28, next() * 6.28, rate(3, 7), rate(1, 3), rate(3, 7)];
+}
+
+/**
+ * A crate's own ride through the freight tube: mostly a wiggle (rocking end to end and side to side, at its own pace),
+ * a turn of its own about the vertical, and only rarely a whole flip end over end or a barrel roll.
+ */
+function tubeRideOf(id: string) {
+  const next = seeded(`${id}:tube`);
+  const sign = () => (next() < 0.5 ? -1 : 1);
+  const flip = next() < TUBE_RIDE.flip ? 1 : 0;
+  return {
+    flip,
+    roll: !flip && next() < TUBE_RIDE.roll ? sign() : 0,
+    yaw: sign() * next() * Math.PI,
+    rock: { size: 0.2 + 0.25 * next(), every: 40 + 40 * next(), at: next() * 6.28 },
+    sway: { size: 0.1 + 0.2 * next(), every: 50 + 50 * next(), at: next() * 6.28 },
+  };
 }
 /** The freight tube: the kit's glass pipe at this scale (its bore clears a crate turning over in it). */
 const TUBE = 1.8;
@@ -924,8 +948,8 @@ const TUBE_SPAN = [TRAIN.factoryX + STATION_HALF, TRAIN.warehouseX - STATION_HAL
 /** Cargo rises into the tube over this many px, and floats this far apart, px. */
 const TUBE_EASE = 90;
 const TUBE_GAP = 40;
-/** Px of tube per radian a floating crate tumbles end over end. */
-const TUBE_ROLL = 70;
+/** How rarely a crate flips end over end in the tube, and how rarely one that doesn't does a barrel roll. */
+const TUBE_RIDE = { flip: 0.12, roll: 0.1 };
 /** Platforms with a wall along their far edge, which carries their title. */
 export const WALLED: Area[] = ['intake', 'working', 'storage'];
 /**
