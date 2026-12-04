@@ -30,8 +30,8 @@ export const STACKS = {
   home: { x: PLATFORM.x + 70, y: PLATFORM.y + 75 },
   /** Fills the building from the left wall below the parking lane; spots over the train's track are left out (see SPOTS). */
   field: { x: PLATFORM.x + 44, y: 142, cols: 10, rows: 10, cw: 136, ch: 70 },
-  /** Each crate up a pile sits this much further up and to the left, like the factory's piles, shown up to 4 high. */
-  lift: 6,
+  /** Piles stand straight up in the 3D view, so a crate's floor spot is its stack's at every level; shown up to 4 high. */
+  lift: 0,
   shownLevels: 4,
 };
 

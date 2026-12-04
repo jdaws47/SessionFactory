@@ -1,12 +1,48 @@
 import type { CrateView } from '../src/shared/types';
-import { ALL_TRACKS, BELT_SPEED, FREIGHT, fromHopper, fromLoop, leaveDockFrom, onwardFrom, HOPPER_DROP, JUNCTIONS, LOOP, NET, type SlotRef, travel, type Waypoint, YARD } from './belts';
-import { AREAS, type Area, CRATE_H, CRATE_W, HOPPER, MACHINE_H, MACHINE_W, type Point, TRAIN_Y, W } from './layout';
+import { BELT_SPEED, FREIGHT, fromHopper, fromLoop, leaveDockFrom, onwardFrom, HOPPER_DROP, LOOP, NET, type SlotRef, type Track, travel, type Waypoint, YARD } from './belts';
+import { type Area, CRATE_H, CRATE_W, HOPPER, type Point, TRAIN_Y } from './layout';
 import { Crane } from './crane';
 import { CELL, cellNear, CELLS, CONFLICTS, REACH_X, REACH_Y, routeCells, SAFE } from './cells';
-import { Smoke } from './smoke';
-import { STACKS, Stacks, stackSpot, Train, TRAIN, WAREHOUSE_X, WORLD_W } from './warehouse';
-import { squircleAt, squirclePath } from './shapes';
-import { awaitingReply, C, crateColor, drawBelt, drawCrane, drawOperator, fillSquircle, junction, machineBack, machineFront, minutes, paintScenery, paintWarehouse, RADIUS, sectionKey, wrap } from './paint';
+import { STACKS, stackCentre, Stacks, stackSpot, Train, TRAIN, WAREHOUSE_X } from './warehouse';
+import { awaitingReply, type MachineMode, modeOf, sectionKey } from './paint';
+
+/** One crate as the 3D view draws it (see Scene.view). */
+export interface ViewCrate {
+  id: string;
+  crate: CrateView;
+  /** Floor spot under the crate (a pile's or stack's own spot, not shifted per level). */
+  x: number;
+  y: number;
+  /** Pile level it sits at (0 = bottom), and how far a crane has lifted it (0..1). */
+  level: number;
+  lift: number;
+  /** What it rests on: a belt, the floor (storage yard, warehouse) or the wagon. */
+  stands: 'belt' | 'floor' | 'wagon';
+  phase: Phase;
+  moving: boolean;
+  held: boolean;
+  /** Buried under another crate in its pile. */
+  covered: boolean;
+  /** Crates under it in its pile. */
+  under: number;
+  /** Left out of a warehouse search. */
+  faded: boolean;
+  /** A new crate still falling into the hopper: the share of its fall left (1 just dropped, 0 landed and out). */
+  falling: number;
+}
+
+export interface SceneView {
+  /** In draw order (lifted crates last). */
+  crates: ViewCrate[];
+  cranes: Record<'storage' | 'freight' | 'gantry', Crane>;
+  train: Train;
+  machines: { pos: Point; crate?: CrateView; mode: MachineMode; asked: boolean }[];
+  /** How far a belt section has run, px. */
+  travelled: (track: Track, section: number) => number;
+  camX: number;
+  archivedCount: number;
+  now: number;
+}
 
 /**
  * A crate's lifecycle. 'floor': on the factory floor. 'toFreight': archived and on its way to the train (belts, freight
@@ -48,11 +84,15 @@ export interface Sprite {
   lift?: number;
   /** Seconds spent waiting for the way to clear; the longest-waiting crates claim belt cells first. */
   waited?: number;
+  /** A new crate falling into the hopper: seconds until it comes out onto the belt below (it holds still till then). */
+  falling?: number;
 }
 
+/** Seconds a new crate takes to fall into the hopper and come out onto the intake belt under it. */
+export const HOPPER_FALL = 1.4;
 /** Seconds the train waits after its last crate is loaded (or unloaded) before setting off. */
 const TRAIN_DWELL = 1;
-/** A crate held up this long (a full lap of the loop takes about 15s) is reported as a likely gridlock. */
+/** A crate held up this long (a full lap of the loop takes about 20s) is reported as a likely gridlock. */
 const GRIDLOCK_SECONDS = 60;
 /** The main loop's sections, every one always running. */
 const LOOP_SECTIONS = LOOP.sections().map((_, i) => sectionKey(LOOP, i));
@@ -64,8 +104,6 @@ export class Scene {
   private archivedCount = 0;
   private serverNow = Date.now();
   private clientAtSync = Date.now();
-  private staticLayer: HTMLCanvasElement | null = null;
-  private staticKey = '';
   /** How far each belt section has travelled (key "belt:section"); sections only advance while carrying something. */
   private beltOffset = new Map<string, number>();
   private running = new Set<string>(LOOP_SECTIONS);
@@ -81,8 +119,6 @@ export class Scene {
   private camTarget = 0;
   /** Warehouse search: crates that don't match are dimmed. */
   highlight = '';
-  private smoke = new Smoke();
-  private lastDraw = 0;
 
   /** A new state snapshot from the server: remember it and lay the floor out for it. */
   setCrates(crates: CrateView[], now: number): void {
@@ -155,6 +191,78 @@ export class Scene {
       beltOffset: this.beltOffset as ReadonlyMap<string, number>,
     };
   }
+  /**
+   * What the 3D view draws: every crate's spot on the floor, what it stands on, its pile level and how far a crane
+   * has lifted it, plus the machinery that moves.
+   */
+  view(): SceneView {
+    const q = this.highlight.trim().toLowerCase();
+    const crates: ViewCrate[] = [];
+    for (const [id, s] of this.drawOrder()) {
+      const c = this.crates.get(id);
+      if (!c) continue;
+      const holder = this.heldBy(id);
+      const moving = s.path.length > 0 || !!s.next;
+      let at: Point = { x: s.x, y: s.y };
+      let level = 0;
+      if (s.phase === 'yard' && !holder) {
+        const w = this.stacks.where(id);
+        if (w) {
+          at = stackCentre(w.index);
+          level = Math.min(w.level, STACKS.shownLevels - 1);
+        }
+      } else if (holder && this.gantryJobs.has(id) && !this.overWagon(at)) {
+        // On the gantry over the warehouse floor: lowered onto (or lifted off) its stack.
+        const w = this.stacks.where(id);
+        level = w ? Math.min(w.level, STACKS.shownLevels - 1) : 0;
+      } else if (s.phase === 'cargo' || (holder && s.wagonSlot !== undefined)) {
+        // In the wagon (or being lowered into it): crates stack up in loading order.
+        level = Math.min(s.wagonSlot ?? 0, 3);
+      } else if (!holder) {
+        level = s.lift ?? this.pileLevel(s);
+      } else {
+        // On a crane: the pile level it was lifted off, or is being lowered onto.
+        level = s.dropLift ?? s.lift ?? 0;
+      }
+      const near = (p: Point) => Math.abs(p.x - at.x) < 2 && Math.abs(p.y - at.y) < 2;
+      const overWagon = this.overWagon(at);
+      const onGantry = !!holder && this.gantryJobs.has(id) && !overWagon;
+      const stands: ViewCrate['stands'] =
+        overWagon || (s.phase === 'cargo' && !onGantry) ? 'wagon' : onGantry || s.phase === 'yard' || NET.storage.slots.some((slot) => near(slot.pos)) ? 'floor' : 'belt';
+      const parked = !moving && !holder;
+      crates.push({
+        id,
+        crate: c,
+        x: at.x,
+        y: at.y,
+        level,
+        lift: holder ? holder.lift : 0,
+        stands,
+        phase: s.phase,
+        moving,
+        held: !!holder,
+        covered: parked && !away(s) && this.covered(s),
+        under: parked && s.phase === 'floor' ? this.restingPileMates(s).filter((o) => o.pileRank > s.pileRank).length : 0,
+        faded: !!q && s.phase === 'yard' && ![c.label, c.jiraKey].some((f) => f?.toLowerCase().includes(q)),
+        falling: (s.falling ?? 0) / HOPPER_FALL,
+      });
+    }
+    return {
+      crates,
+      cranes: { storage: this.cranes.storage, freight: this.cranes.freight, gantry: this.gantry },
+      train: this.train,
+      machines: this.machineStates().map((m) => ({ pos: m.pos, crate: m.crate, mode: modeOf(m.crate), asked: awaitingReply(m.crate) })),
+      travelled: (track, section) => this.beltOffset.get(sectionKey(track, section)) ?? 0,
+      camX: this.camX,
+      archivedCount: this.archivedCount,
+      now: this.now(),
+    };
+  }
+
+  private overWagon(p: Point): boolean {
+    return Math.abs(p.x - this.train.x) < TRAIN.wagonW / 2 && Math.abs(p.y - TRAIN.wagonY) < CRATE_H;
+  }
+
   /** A recalled crate's train has left the warehouse while you watched; follow it once it crosses the page edge. */
   private followHome = false;
   /** Counts crates coming to rest (see Sprite.settled). */
@@ -189,7 +297,7 @@ export class Scene {
       } else if (c.reactivationCount > 0) {
         s = { x: FREIGHT.wagon.x, y: FREIGHT.wagon.y, at: to, currentTo: to, path: travel({ zone: 'freight', slot: 0 }, to), phase: 'floor', pileRank, pileSize };
       } else {
-        s = { x: HOPPER_DROP.x, y: HOPPER.y + HOPPER.h - CRATE_H / 2, at: to, currentTo: to, path: fromHopper(to), phase: 'floor', pileRank, pileSize };
+        s = { x: HOPPER_DROP.x, y: HOPPER.y + HOPPER.h / 2, at: to, currentTo: to, path: fromHopper(to), phase: 'floor', pileRank, pileSize, falling: HOPPER_FALL };
       }
       this.sprites.set(c.id, s);
       return;
@@ -539,6 +647,10 @@ export class Scene {
     for (const k of this.running) this.beltOffset.set(k, (this.beltOffset.get(k) ?? 0) + BELT_SPEED * dt);
 
     for (const [id, s] of this.sprites) {
+      if (s.falling) {
+        s.falling = Math.max(0, s.falling - dt);
+        continue;
+      }
       const was = { x: s.x, y: s.y };
       let budget = Math.min(BELT_SPEED * dt, allowed.get(id) ?? Infinity);
       while (budget > 0 && (s.path.length || s.next)) {
@@ -773,15 +885,6 @@ export class Scene {
     });
   }
 
-  hit(p: Point): string | null {
-    for (const [id, s] of this.drawOrder().reverse()) {
-      if (s.phase === 'toFreight' || s.phase === 'cargo') continue;
-      const { x, y } = this.pileOffset(s);
-      if (Math.abs(p.x - x) <= CRATE_W / 2 + 3 && Math.abs(p.y - y) <= CRATE_H / 2 + 3) return id;
-    }
-    return null;
-  }
-
   private drawOrder(): [string, Sprite][] {
     // Warehouse stacks draw bottom crate first, so higher crates sit on top of lower ones.
     const key = ([id, s]: [string, Sprite]) => {
@@ -818,6 +921,13 @@ export class Scene {
     return moving || away(s) ? 0 : Math.max(0, Math.min(s.pileSize - 1, 3) - s.pileRank);
   }
 
+  private machineStates(): { pos: Point; crate?: CrateView }[] {
+    return NET.working.slots.map((slot, index) => {
+      const entry = [...this.sprites.entries()].find(([, s]) => s.phase === 'floor' && s.at.zone === 'working' && s.at.slot === index && s.pileRank === 0 && !s.path.length && !s.next);
+      return { pos: slot.pos, crate: entry ? this.crates.get(entry[0]) : undefined };
+    });
+  }
+
   private pileOffset(s: Sprite): Point {
     const k = s.lift ?? this.pileLevel(s);
     return { x: s.x - k * 6, y: s.y - k * 6 };
@@ -825,285 +935,6 @@ export class Scene {
 
   private now(): number {
     return this.serverNow + (Date.now() - this.clientAtSync);
-  }
-
-  draw(ctx: CanvasRenderingContext2D, t: number, opts: { hover: string | null; selected: string | null; terminals: boolean; pixelRatio: number }): void {
-    this.drawStatic(ctx, opts.pixelRatio);
-    ctx.save();
-    ctx.translate(-this.camX, 0);
-    for (const track of ALL_TRACKS) drawBelt(ctx, track, (i) => this.beltOffset.get(sectionKey(track, i)) ?? 0);
-    for (const j of JUNCTIONS) junction(ctx, j.at, j.kind);
-    this.drawHopper(ctx, opts.terminals);
-    this.drawTrain(ctx, t);
-    drawOperator(ctx, t);
-
-    const machines = this.machineStates();
-    machines.forEach((m) => machineBack(ctx, m.pos, t, m.index, m.crate));
-    for (const m of machines) {
-      const stack = { x: m.pos.x + MACHINE_W / 2 - 18, y: m.pos.y - MACHINE_H / 2 - 16 };
-      const mode = m.crate ? (m.crate.zone === 'alert' ? 'jammed' : 'working') : 'idle';
-      this.smoke.source(`stack-${m.index}`, stack, mode === 'working', 'stack');
-      // Blocked machines belch; one simply awaiting your reply sits quiet.
-      this.smoke.source(`belch-${m.index}`, stack, mode === 'jammed' && !awaitingReply(m.crate), 'belch');
-    }
-
-    const q = this.highlight.trim().toLowerCase();
-    for (const [id, s] of this.drawOrder()) {
-      const c = this.crates.get(id);
-      if (!c) continue;
-      this.drawCrate(ctx, c, s, id === opts.hover, id === opts.selected);
-      // Warehouse search: crates that don't match fade back.
-      if (q && s.phase === 'yard' && ![c.label, c.jiraKey].some((f) => f?.toLowerCase().includes(q))) {
-        fillSquircle(ctx, s.x - CRATE_W / 2 - 1, s.y - CRATE_H / 2 - 1, CRATE_W + 2, CRATE_H + 2, RADIUS.crate, 'rgba(18,16,14,0.78)');
-      }
-    }
-
-    machines.forEach((m) => machineFront(ctx, m.pos, t, m.crate));
-    this.drawJamTag(ctx);
-    const dt = this.lastDraw ? Math.min(0.1, (t - this.lastDraw) / 1000) : 0;
-    this.lastDraw = t;
-    this.smoke.update(dt);
-    this.smoke.draw(ctx, (x, y, size) => squirclePath(ctx, x, y, size, size, size * 0.3));
-    drawCrane(ctx, this.cranes.storage, YARD.rails);
-    drawCrane(ctx, this.cranes.freight, FREIGHT.rails);
-    drawCrane(ctx, this.gantry, STACKS.rails);
-    this.drawBadges(ctx);
-    ctx.restore();
-  }
-
-  /**
-   * Live tags beside the assembly hall title while machines wait on you: red for sessions blocked on a prompt
-   * (permission, the question tool), yellow for ones whose last message asked you something in plain text.
-   */
-  private drawJamTag(ctx: CanvasRenderingContext2D): void {
-    const waiting = [...this.crates.values()].filter((c) => !c.archived && c.zone === 'alert');
-    const asked = waiting.filter((c) => awaitingReply(c)).length;
-    const blocked = waiting.length - asked;
-    const tags = [
-      ...(blocked ? [{ label: `${blocked} jammed · blocked on you`, fill: C.alert, ink: '#fff' }] : []),
-      ...(asked ? [{ label: `${asked} awaiting your reply`, fill: C.awaiting, ink: '#1c1917' }] : []),
-    ];
-    if (!tags.length) return;
-    const a = AREAS.working;
-    ctx.font = '800 13px system-ui, sans-serif';
-    let left = a.x + 16 + ctx.measureText(a.title).width + 30;
-    ctx.font = '800 11px system-ui, sans-serif';
-    ctx.textAlign = 'left';
-    for (const tag of tags) {
-      const w = ctx.measureText(tag.label).width + 16;
-      fillSquircle(ctx, left, a.y + 13, w, 22, RADIUS.small, tag.fill);
-      ctx.fillStyle = tag.ink;
-      ctx.fillText(tag.label, left + 8, a.y + 28);
-      left += w + 8;
-    }
-  }
-
-  private machineStates(): { pos: Point; index: number; crate?: CrateView }[] {
-    return NET.working.slots.map((slot, index) => {
-      const entry = [...this.sprites.entries()].find(([, s]) => s.phase === 'floor' && s.at.zone === 'working' && s.at.slot === index && s.pileRank === 0 && !s.path.length && !s.next);
-      return { pos: slot.pos, index, crate: entry ? this.crates.get(entry[0]) : undefined };
-    });
-  }
-
-  /** Scenery that never changes is painted once into an offscreen canvas per size. */
-  private drawStatic(ctx: CanvasRenderingContext2D, ratio: number): void {
-    const key = `${ctx.canvas.width}x${ctx.canvas.height}`;
-    if (!this.staticLayer || this.staticKey !== key) {
-      const layer = document.createElement('canvas');
-      layer.width = Math.round(ctx.canvas.width * (WORLD_W / W));
-      layer.height = ctx.canvas.height;
-      const g = layer.getContext('2d')!;
-      g.setTransform(ratio, 0, 0, ratio, 0, 0);
-      paintScenery(g);
-      paintWarehouse(g);
-      this.staticLayer = layer;
-      this.staticKey = key;
-    }
-    ctx.save();
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.drawImage(this.staticLayer, -Math.round(this.camX * ratio), 0);
-    ctx.restore();
-  }
-
-  private drawHopper(ctx: CanvasRenderingContext2D, clickable: boolean): void {
-    const { x, y, w, h } = HOPPER;
-    const cx = x + w / 2;
-    ctx.save();
-    ctx.shadowColor = 'rgba(0,0,0,0.5)';
-    ctx.shadowBlur = 12;
-    ctx.shadowOffsetY = 5;
-    ctx.beginPath();
-    ctx.moveTo(x, y + 5);
-    ctx.bezierCurveTo(x, y + 1, x + 1, y, x + 5, y);
-    ctx.lineTo(x + w - 5, y);
-    ctx.bezierCurveTo(x + w - 1, y, x + w, y + 1, x + w, y + 5);
-    ctx.bezierCurveTo(x + w, y + h * 0.55, cx + 34, y + h * 0.6, cx + 32, y + h);
-    ctx.lineTo(cx - 32, y + h);
-    ctx.bezierCurveTo(cx - 34, y + h * 0.6, x, y + h * 0.55, x, y + 5);
-    const grad = ctx.createLinearGradient(0, y, 0, y + h);
-    grad.addColorStop(0, C.machineTop);
-    grad.addColorStop(1, C.machineBottom);
-    ctx.fillStyle = grad;
-    ctx.fill();
-    ctx.restore();
-    fillSquircle(ctx, x - 3, y - 4, w + 6, 10, RADIUS.small, C.orange);
-    ctx.fillStyle = C.text;
-    ctx.font = '700 12px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('HOPPER', cx, y + 36);
-    if (clickable) {
-      ctx.fillStyle = C.amber;
-      ctx.font = '600 10px system-ui, sans-serif';
-      ctx.fillText('click for a new session', cx, y + 52);
-    }
-  }
-
-  /** The freight train: one wagon with an engine at each end, since it shuttles both ways. */
-  private drawTrain(ctx: CanvasRenderingContext2D, t: number): void {
-    const a = AREAS.freight;
-    const cx = this.train.x;
-    const wagonX = cx - TRAIN.wagonW / 2;
-    const engines = [cx - TRAIN.half, cx + TRAIN.half - 40];
-    const body = ctx.createLinearGradient(0, TRAIN_Y - 22, 0, TRAIN_Y + 14);
-    body.addColorStop(0, '#f6a24a');
-    body.addColorStop(1, C.orangeDark);
-    ctx.save();
-    ctx.shadowColor = 'rgba(0,0,0,0.5)';
-    ctx.shadowBlur = 10;
-    ctx.shadowOffsetY = 4;
-    fillSquircle(ctx, wagonX, TRAIN_Y - 10, TRAIN.wagonW, 24, RADIUS.small, '#4a4e55');
-    for (const ex of engines) fillSquircle(ctx, ex, TRAIN_Y - 18, 40, 32, RADIUS.medium, body);
-    ctx.restore();
-    // Cab windows face outwards; stacks sit towards the wagon.
-    fillSquircle(ctx, engines[0] + 4, TRAIN_Y - 12, 13, 10, RADIUS.small, '#16181b');
-    fillSquircle(ctx, engines[1] + 23, TRAIN_Y - 12, 13, 10, RADIUS.small, '#16181b');
-    fillSquircle(ctx, engines[0] + 26, TRAIN_Y - 27, 8, 10, RADIUS.small, '#6b6f76');
-    fillSquircle(ctx, engines[1] + 6, TRAIN_Y - 27, 8, 10, RADIUS.small, '#6b6f76');
-    for (const wx of [wagonX + 16, wagonX + TRAIN.wagonW - 16, engines[0] + 10, engines[0] + 30, engines[1] + 10, engines[1] + 30]) {
-      squircleAt(ctx, wx, TRAIN_Y + 15, 11);
-      ctx.fillStyle = '#121315';
-      ctx.fill();
-    }
-    // Only the engine in front, the one doing the pulling, smokes.
-    this.smoke.source('engine-east', { x: engines[1] + 10, y: TRAIN_Y - 31 }, this.train.heading > 0, 'engine');
-    this.smoke.source('engine-west', { x: engines[0] + 30, y: TRAIN_Y - 31 }, this.train.heading < 0, 'engine');
-    ctx.fillStyle = C.dim;
-    ctx.font = '600 11px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText(`${this.archivedCount} archived · click to browse`, a.x + a.w / 2, a.y + a.h - 12);
-  }
-
-  private drawCrate(ctx: CanvasRenderingContext2D, c: CrateView, s: Sprite, hover: boolean, selected: boolean): void {
-    const moving = s.path.length > 0 || !!s.next;
-    const off = this.pileOffset(s);
-    const x = Math.round(off.x - CRATE_W / 2);
-    const y = Math.round(off.y - CRATE_H / 2);
-    const cx = x + CRATE_W / 2;
-    // Ended sessions look dimmed wherever their crate is: parked, on a belt, on a crane or on the train.
-    const parked = c.zone === 'storage';
-    const buried = !moving && !away(s) && this.covered(s);
-
-    const holder = this.heldBy(c.id);
-    const lifted = holder ? holder.lift : 0;
-    ctx.save();
-    if (lifted) {
-      // Top-down: a lifted crate is closer to the camera (bigger) and its shadow falls further away.
-      const k = 1 + 0.08 * lifted;
-      ctx.translate(cx, y + CRATE_H / 2);
-      ctx.scale(k, k);
-      ctx.translate(-cx, -(y + CRATE_H / 2));
-    }
-    ctx.save();
-    ctx.globalAlpha = parked ? 0.62 : 1;
-    ctx.shadowColor = 'rgba(0,0,0,0.55)';
-    ctx.shadowBlur = 8 + 12 * lifted;
-    ctx.shadowOffsetY = 4 + 16 * lifted;
-    const body = ctx.createLinearGradient(0, y, 0, y + CRATE_H);
-    body.addColorStop(0, crateColor(c.id, 58));
-    body.addColorStop(1, crateColor(c.id, 38));
-    fillSquircle(ctx, x, y, CRATE_W, CRATE_H, RADIUS.crate, body);
-    ctx.restore();
-    if (buried) {
-      ctx.restore();
-      return;
-    }
-
-    ctx.save();
-    ctx.globalAlpha = parked ? 0.62 : 1;
-    ctx.strokeStyle = crateColor(c.id, 26);
-    ctx.lineWidth = 2.5;
-    squirclePath(ctx, x + 1.5, y + 1.5, CRATE_W - 3, CRATE_H - 3, RADIUS.crate - 1);
-    ctx.stroke();
-    fillSquircle(ctx, x + 6, y + 7, CRATE_W - 12, CRATE_H - 14, RADIUS.medium, 'rgba(14,12,10,0.8)');
-    ctx.fillStyle = '#fff';
-    ctx.font = '700 12px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    const lines = wrap(ctx, c.label, CRATE_W - 22, 2);
-    const top = y + CRATE_H / 2 - (lines.length - 1) * 7 + 4;
-    lines.forEach((l, i) => ctx.fillText(l, cx, top + i * 14));
-    ctx.restore();
-    if (holder) {
-      ctx.save();
-      ctx.strokeStyle = 'rgba(147,197,253,0.6)';
-      ctx.shadowColor = '#60a5fa';
-      ctx.shadowBlur = 10;
-      ctx.lineWidth = 2;
-      squirclePath(ctx, x - 2, y - 2, CRATE_W + 4, CRATE_H + 4, RADIUS.crate + 1);
-      ctx.stroke();
-      ctx.restore();
-    }
-    ctx.restore();
-
-    if (selected || hover) {
-      ctx.strokeStyle = selected ? C.amber : 'rgba(255,255,255,0.85)';
-      ctx.lineWidth = 2;
-      squirclePath(ctx, x - 5, y - 5, CRATE_W + 10, CRATE_H + 10, RADIUS.crate + 3);
-      ctx.stroke();
-    }
-
-    ctx.textAlign = 'center';
-    if (c.jiraKey && c.jiraKey !== c.label && (!moving || hover)) {
-      ctx.font = '700 10px ui-monospace, monospace';
-      const w = ctx.measureText(c.jiraKey).width + 12;
-      fillSquircle(ctx, cx - w / 2, y + CRATE_H + 3, w, 15, RADIUS.small, 'rgba(14,12,10,0.75)');
-      ctx.fillStyle = C.text;
-      ctx.fillText(c.jiraKey, cx, y + CRATE_H + 14);
-    }
-  }
-
-  /** Crate badges (SHIP? everywhere; pile count and wait time when parked), drawn last so nothing covers them. */
-  private drawBadges(ctx: CanvasRenderingContext2D): void {
-    for (const [id, s] of this.drawOrder()) {
-      const c = this.crates.get(id);
-      const parked = !s.path.length && !s.next && !this.heldBy(id);
-      if (!c || s.phase !== 'floor' || (parked && this.covered(s))) continue;
-      const top = this.pileOffset(s);
-      const x = Math.round(top.x - CRATE_W / 2);
-      const y = Math.round(top.y - CRATE_H / 2);
-      const cx = x + CRATE_W / 2;
-      ctx.textAlign = 'center';
-      const under = parked ? this.restingPileMates(s).filter((o) => o.pileRank > s.pileRank).length : 0;
-      if (under > 0) {
-        const label = `+${under}`;
-        ctx.font = '800 10px system-ui, sans-serif';
-        const w = ctx.measureText(label).width + 10;
-        fillSquircle(ctx, x - 8, y - 8, w, 16, RADIUS.small, '#e5e7eb');
-        ctx.fillStyle = '#111';
-        ctx.fillText(label, x - 8 + w / 2, y + 4);
-      }
-      if (parked && c.zone === 'dock') {
-        ctx.fillStyle = C.dim;
-        ctx.font = '10px system-ui, sans-serif';
-        ctx.fillText(`waiting ${minutes(this.now() - c.zoneSince)}`, cx, y - 6);
-      }
-      // "Ready to ship" belongs to the session, so it travels with the crate.
-      if (c.readyToShip) {
-        fillSquircle(ctx, x + CRATE_W - 26, y - 9, 36, 15, RADIUS.small, C.ship);
-        ctx.fillStyle = '#052e22';
-        ctx.font = '800 9px system-ui, sans-serif';
-        ctx.fillText('SHIP?', x + CRATE_W - 8, y + 2);
-      }
-    }
   }
 }
 

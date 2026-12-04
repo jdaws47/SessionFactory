@@ -114,8 +114,13 @@ code {
   place-items: center;
 }
 
+#world,
 #floor {
+  grid-area: 1 / 1;
   display: block;
+}
+
+#floor {
   cursor: default;
 }
 

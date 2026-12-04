@@ -5,8 +5,7 @@ import { CRATE_H, CRATE_W } from '../web/layout';
 
 describe('belt interlocking', () => {
   it('cells that do not conflict never hold crates that touch, with them up to half a cell further together', () => {
-    // Crates passing close by are let off 3px a side, as the footprint trims them.
-    const touch = (dx: number, dy: number) => Math.abs(dx) < CRATE_W - 6 && Math.abs(dy) < CRATE_H - 6;
+    const touch = (dx: number, dy: number) => Math.abs(dx) < CRATE_W && Math.abs(dy) < CRATE_H;
     const slack = [-CELL / 4, 0, CELL / 4];
     const conflicts = CONFLICTS.map((l) => new Set(l));
     for (let a = 0; a < CELLS.length; a++) {
@@ -33,7 +32,7 @@ describe('belt interlocking', () => {
   });
 
   it('a crate waiting to merge waits clear of the belt it joins: the last cell before every merger is not safe', () => {
-    for (const j of JUNCTIONS.filter((k) => k.kind === 'merger')) expect(SAFE[cellAt(j.branch, j.branch.total - CELL)]).toBe(false);
+    for (const b of JUNCTIONS.flatMap((j) => j.branches.filter((k) => k.kind === 'merger'))) expect(SAFE[cellAt(b.track, b.track.total - CELL)]).toBe(false);
   });
 
   it('a crate can stop on the loop away from its junctions', () => {

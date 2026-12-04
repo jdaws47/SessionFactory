@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-Session Factory is a personal, local-only web app that shows every Claude Code session running in `clean-room/` as a crate on a factory floor. Crates ride conveyors between zones as the session's state changes. It is a TypeScript Node backend (`ws` for push, plain `http`) and a Vite-built vanilla-TS canvas front end. It is not part of the VIDA platform and is never deployed.
+Session Factory is a personal, local-only web app that shows every Claude Code session running in `clean-room/` as a crate on a factory floor. Crates ride conveyors between zones as the session's state changes. It is a TypeScript Node backend (`ws` for push, plain `http`) and a Vite-built vanilla-TS front end that draws the floor in 3D (three.js, Kenney's Factory Kit, orthographic isometric camera) with a flat 2D canvas for labels on top. It is not part of the VIDA platform and is never deployed.
 
 ## Commands
 
@@ -55,12 +55,19 @@ src/server/
   main.ts             Wiring, REST routes, state broadcast
 web/
   layout.ts           Fixed 1600x900 floor: areas and props
-  scene.ts            Crate simulation (belts, piles, cranes, train, warehouse) and the scene's own draw passes
-  paint.ts            Stateless painting: palette, drawing helpers, scenery, belts, machines, cranes, operator
+  scene.ts            Crate simulation (belts, piles, cranes, freight tube, warehouse, hopper drop); produces a SceneView, draws nothing
+  world3d.ts          The 3D floor: Kit models placed from layout/belts, built once; crates, cranes, belt seams and lights follow
+                      the SceneView every frame. Floor px (x, y) -> world (x / S, height, y / S)
+  models.ts           Loads the Kit models listed in MODEL_NAMES. The whole kit is in assets/factory-kit (CC0, Kenney)
+  overlay.ts          Flat labels on the 2D canvas, pinned to 3D points through the camera: crate tags, badges, tool signs
+  laid.ts             Which stretch of each belt is laid (not the ends hidden under a junction)
+  paint.ts            Palette and canvas helpers for the overlay and UI, section and machine-mode naming
+  demo.ts, snapshot.ts  Dev-only: a made-up floor and a page (vite dev: /snapshot.html?seconds=25) that renders it without the server
   belts.ts            One-way belt network: clockwise loop; one belt per zone (loop → zone → loop); every slot is on a
                       zone belt (dock/intake queues) or has its own in/out branch (assemblers, alert, storage). travel() routes.
                       Belts are one-way and never cross: they only meet at JUNCTIONS, found from the network (a belt
-                      starting partway along another is a splitter, one ending partway along another is a merger)
+                      starting partway along another is a splitter, one ending partway along another is a merger).
+                      Belts meeting at one point share one junction: the main belt plus up to two branches, one either side
   cells.ts            Belt interlocking: belts as cells, which cells conflict (crates on them would touch) and which are
                       safe to stop on. scene.ts claims cells for every move
   shapes.ts           Squircle helpers; the canvas never draws true circles or ovals
@@ -95,6 +102,8 @@ FUZZ=1 npx vitest run test/fuzz.test.ts   # long belt stress run (270 random flo
 ```
 
 The floor stress harness (`test/floor.ts`, `runFloor()`) backs both the scene's stress tests and the fuzz: no gridlock, no overlaps, no jumps, every crate settled on its server spot, and every crate carried by its belt section. Rerun the fuzz after any belt, cell or layout change.
+
+The 3D view has no unit tests; check it by eye on the snapshot page (`npx vite`, then `/snapshot.html?seconds=25`). To use another Kit model, add its name to `MODEL_NAMES`.
 
 CI: `.github/workflows/test.yml` runs `npm ci`, the typecheck and the tests on every pull request (Node 22).
 

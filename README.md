@@ -59,6 +59,16 @@ npm run hooks -- install
 
 Sessions started before the hooks were installed show up after a restart.
 
+## Art sources
+
+Where the floor's models and sprites come from. Each one's licence travels with it in the repo.
+
+| Asset | Source | Licence | In the repo | Used for |
+|---|---|---|---|---|
+| Factory Kit 3.0 by Kenney | [kenney.nl/assets/factory-kit](https://kenney.nl/assets/factory-kit) | CC0 ([License.txt](web/assets/factory-kit/License.txt)) | `web/assets/factory-kit/`, the whole kit, unchanged | The 3D floor: belts, machines, hopper, cranes, walls, freight tube, crates. `MODEL_NAMES` in `web/models.ts` lists the models in use |
+
+The 3D view is rendered with [three.js](https://threejs.org) (MIT). Labels, badges and signs on top are drawn in code, with no image assets.
+
 ## Known limits
 
 - After you approve a permission prompt, the assembler stays jammed until that tool finishes, because Claude Code has no "permission granted" hook.
