@@ -402,17 +402,17 @@ export const ALL_TRACKS: Track[] = [
 ];
 
 /**
- * Where belts meet. A belt is one-way and never crosses another: it can only start partway along another belt (a
- * splitter, where crates turn off onto it) or end partway along one (a merger, where they join it). Found from the
- * network itself, so every such point is one.
+ * Where belts meet: one point on a belt that runs on through it, with the belts that branch there. A belt is one-way
+ * and never crosses another: it can only start partway along another belt (splitting off, where crates turn onto it)
+ * or end partway along one (merging, where they join it). A junction takes up to four belts: the main belt in and out,
+ * and a branch on either side. Found from the network itself, so every such point is one.
  */
 export interface Junction {
-  kind: 'splitter' | 'merger';
   /** The belt that runs on through the junction. */
   main: Track;
-  /** The belt that starts (splitter) or ends (merger) there. */
-  branch: Track;
-  /** Where the branch's leg meets the main belt (the corner of its turn), where the block is drawn. */
+  /** The belts that start (split off) or end (merge) there: one, or one on each side of the main belt. */
+  branches: { kind: 'splitter' | 'merger'; track: Track }[];
+  /** Where the branches' legs meet the main belt (the corner of their turn), where the block is drawn. */
   at: Point;
 }
 
@@ -425,13 +425,18 @@ function partwayAlong(p: Point, t: Track): boolean {
 
 function findJunctions(tracks: Track[]): Junction[] {
   const out: Junction[] = [];
-  for (const branch of tracks) {
+  const add = (main: Track, at: Point, branch: Junction['branches'][number]) => {
+    const j = out.find((k) => k.main === main && Math.hypot(k.at.x - at.x, k.at.y - at.y) < 1);
+    if (j) j.branches.push(branch);
+    else out.push({ main, at, branches: [branch] });
+  };
+  for (const track of tracks) {
     for (const main of tracks) {
-      if (main === branch) continue;
-      const pts = branch.pts;
+      if (main === track) continue;
+      const pts = track.pts;
       // The block stands at the branch's first corner (where its leg leaves the main belt) or its last (where it joins).
-      if (partwayAlong(pts[0], main)) out.push({ kind: 'splitter', main, branch, at: branch.bends[0] ?? pts[0] });
-      if (partwayAlong(pts[pts.length - 1], main)) out.push({ kind: 'merger', main, branch, at: branch.bends[branch.bends.length - 1] ?? pts[pts.length - 1] });
+      if (partwayAlong(pts[0], main)) add(main, track.bends[0] ?? pts[0], { kind: 'splitter', track });
+      if (partwayAlong(pts[pts.length - 1], main)) add(main, track.bends[track.bends.length - 1] ?? pts[pts.length - 1], { kind: 'merger', track });
     }
   }
   return out;

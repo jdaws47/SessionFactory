@@ -64,12 +64,12 @@ export const CONFLICTS: number[][] = CELLS.map(() => []);
 
 /** Whether track `a` splits off track `b` (a splitter: it starts partway along b). */
 function branchesOff(a: Track, b: Track): boolean {
-  return JUNCTIONS.some((j) => j.kind === 'splitter' && j.branch === a && j.main === b);
+  return JUNCTIONS.some((j) => j.main === b && j.branches.some((k) => k.kind === 'splitter' && k.track === a));
 }
 
 /** Whether track `a` merges into track `b` (a merger: it ends partway along b). */
 function mergesInto(a: Track, b: Track): boolean {
-  return JUNCTIONS.some((j) => j.kind === 'merger' && j.branch === a && j.main === b);
+  return JUNCTIONS.some((j) => j.main === b && j.branches.some((k) => k.kind === 'merger' && k.track === a));
 }
 
 /**
