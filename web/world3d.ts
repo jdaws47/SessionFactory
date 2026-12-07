@@ -4,7 +4,7 @@
  * cranes, belt seams and machine lights follow the scene's view every frame.
  */
 import * as THREE from 'three';
-import { ALL_TRACKS, HOPPER_DROP, JUNCTIONS, NET } from './belts';
+import { ALL_TRACKS, FREIGHT, HOPPER_DROP, JUNCTIONS, NET, YARD } from './belts';
 import { type Area, AREAS, H, HOPPER, OPERATOR, type Point, type Rect, W } from './layout';
 import { C, fillSquircle, RADIUS } from './paint';
 import { laid } from './laid';
@@ -21,16 +21,20 @@ export const BELT_TOP = 0.4 * BELT_SQUASH;
 export const LEVEL = 0.55 * 0.85;
 /** Height a crane carries a crate at, fully lifted (above any pile it passes over). */
 const CARRY = 1.9;
-/** The warehouse gantry's rails stand this high, on pipes this thick (as a scale of the kit's pipe). */
-const GANTRY_H = 2.6;
-const PIPE = 0.22;
+/**
+ * The warehouse crane is the kit's jib crane at TRACK_CRANE scale on tracks along the back and front of the
+ * warehouse, its arm stretched across the whole field to a second support.
+ */
+const TRACK_CRANE = 1.5;
+/** Where the kit crane's arm reaches its full width, before the chamfer on its tip (its own units). */
+const ARM_END = 2.94;
 /**
  * Jib cranes for the storage yard and the freight station: each post stands clear of crate spots and belts, and
  * the arm (3 units long at scale 1) reaches every spot its crane serves.
  */
 const JIB = {
-  storage: { post: { x: 1275, y: 217 }, scale: 1.6 },
-  freight: { post: { x: 1335, y: 630 }, scale: 1.2 },
+  storage: { post: YARD.post, scale: 1.6 },
+  freight: { post: FREIGHT.post, scale: 1.2 },
 };
 const ELEVATION = THREE.MathUtils.degToRad(40);
 const YAW = THREE.MathUtils.degToRad(-28);
@@ -139,7 +143,7 @@ function put(o: THREE.Object3D, p: Point, y = 0, turn = 0): THREE.Object3D {
   return o;
 }
 
-/** A crane as drawn: the kit's chain-and-magnet lift hanging from a jib's arm, or from a gantry's bridge. */
+/** A crane as drawn: the kit's chain-and-magnet lift hanging from a jib's arm. */
 interface CraneRig {
   /** Height the lift hangs from. */
   top: number;
@@ -149,8 +153,8 @@ interface CraneRig {
   /** A jib crane: its post, and the arm that swings to point at the lift. */
   post?: Point;
   arm?: THREE.Object3D;
-  /** A gantry: the bridge that runs along the rails with the lift. */
-  bridge?: THREE.Object3D;
+  /** A crane on a track: the carriage that runs along it with the lift. */
+  carriage?: THREE.Object3D;
 }
 
 interface Machine {
@@ -218,7 +222,7 @@ export class World3D {
     this.cranes = {
       storage: this.jib(JIB.storage.post, JIB.storage.scale),
       freight: this.jib(JIB.freight.post, JIB.freight.scale),
-      gantry: this.gantry(STACKS.rails),
+      gantry: this.trackCrane(STACKS.track),
     };
     this.collectObstacles();
     this.occluders = this.scene.children.filter((o) => o !== this.floorTiles && o !== this.groundMesh && !(o instanceof THREE.Light));
@@ -400,7 +404,7 @@ export class World3D {
     });
   }
 
-  /** Footprints of everything on the floor: belts, junctions, crate spots, crane rails, the hopper, your desk, the rail. */
+  /** Footprints of everything on the floor: belts, junctions, crate spots, the crane track, the hopper, your desk, the rail. */
   private collectObstacles(): void {
     const around = (p: Point, hw: number, hh: number): Rect => ({ x: p.x - hw, y: p.y - hh, w: hw * 2, h: hh * 2 });
     for (const track of ALL_TRACKS) {
@@ -415,7 +419,7 @@ export class World3D {
     for (const zone of Object.values(NET)) for (const slot of zone.slots) this.obstacles.push(around(slot.pos, 20, 20));
     for (const slot of NET.working.slots) this.obstacles.push(around(slot.pos, 0.6 * MACHINE * S, 0.75 * MACHINE * S));
     for (const j of Object.values(JIB)) this.obstacles.push(around(j.post, 24, 24));
-    for (const x of [STACKS.rails.left, STACKS.rails.right]) this.obstacles.push({ x: x - 8, y: STACKS.rails.top - 8, w: 16, h: STACKS.rails.bottom - STACKS.rails.top + 16 });
+    for (const y of [STACKS.track.back, STACKS.track.front]) this.obstacles.push({ x: STACKS.track.left, y: y - STACKS.support.hd, w: STACKS.track.right - STACKS.track.left, h: STACKS.support.hd * 2 });
     for (const p of SPOTS) this.obstacles.push(around(p, 20, 20));
     this.obstacles.push(HOPPER, { x: OPERATOR.x - 12, y: OPERATOR.y - 22, w: 74, h: 44 });
     this.obstacles.push({ x: TRAIN.factoryX - STATION_HALF, y: TRAIN.wagonY - (TUBE * S) / 2, w: TRAIN.warehouseX - TRAIN.factoryX + STATION_HALF * 2, h: TUBE * S });
@@ -600,24 +604,47 @@ export class World3D {
     return { ...this.lift(3 * scale), post, arm: crane.getObjectByName('arm')! };
   }
 
-  /** A gantry over the warehouse, all kit parts: yellow posts at the corners, pipes for rails and the bridge. */
-  private gantry(r: { left: number; right: number; top: number; bottom: number }): CraneRig {
-    for (const x of [r.left, r.right]) {
-      for (const y of [r.top, r.bottom]) {
-        const leg = put(model('structure-yellow-tall'), { x, y });
-        leg.scale.set(1, GANTRY_H / 2, 1);
-        this.scene.add(leg);
+  /**
+   * The warehouse crane, all kit parts: a jib crane on a track along each of the back and front edges, their arms
+   * joined across the field, never swinging. The supports run along the tracks and the lift runs out along the arm.
+   */
+  private trackCrane(r: { left: number; right: number; back: number; front: number }): CraneRig {
+    const n = Math.round(X(r.right - r.left));
+    for (const y of [r.back, r.front]) {
+      for (let k = 0; k < n; k++) {
+        const piece = put(model('conveyor-bars-stripe'), { x: r.left + ((r.right - r.left) / n) * (k + 0.5), y });
+        piece.scale.set(X(r.right - r.left) / n, 1, TRACK_CRANE);
+        this.scene.add(piece);
       }
-      const rail = put(model('pipe-large-long'), { x, y: (r.top + r.bottom) / 2 }, GANTRY_H, 1);
-      rail.scale.set(Z(r.bottom - r.top) / 2, PIPE, PIPE);
-      this.scene.add(rail);
     }
-    const bridge = new THREE.Group();
-    const beam = put(model('pipe-large-long'), { x: (r.left + r.right) / 2, y: 0 }, GANTRY_H + PIPE);
-    beam.scale.set(X(r.right - r.left) / 2, PIPE, PIPE);
-    bridge.add(beam);
-    this.scene.add(bridge);
-    return { ...this.lift(GANTRY_H + PIPE), bridge };
+    const carriage = new THREE.Group();
+    // Two kit cranes face each other, one on each track, their arms stretched to meet halfway: each end of the span,
+    // counterweight and all, is the kit crane's.
+    const [crane, support] = [
+      { y: r.back, turn: 2 },
+      { y: r.front, turn: 0 },
+    ].map(({ y, turn }) => {
+      const half = put(model('crane'), { x: 0, y }, 0.25, turn);
+      half.scale.setScalar(TRACK_CRANE);
+      const arm = half.getObjectByName('arm')!;
+      arm.scale.set(1.6, 1.6, 1);
+      // Everything past the boom's midpoint (the tip) moves out, so the counterweight keeps its shape. The tip's
+      // chamfered cap (its last 0.05) is pressed flat onto the full-width end, so the two arms meet flush.
+      const extra = Z(r.front - r.back) / 2 / TRACK_CRANE - ARM_END;
+      arm.traverse((o) => {
+        if (!(o instanceof THREE.Mesh)) return;
+        o.geometry = o.geometry.clone();
+        const at = o.geometry.getAttribute('position') as THREE.BufferAttribute;
+        for (let i = 0; i < at.count; i++) if (at.getZ(i) < -1.5) at.setZ(i, Math.max(at.getZ(i), -ARM_END) - extra);
+        o.geometry.computeBoundingSphere();
+      });
+      return half;
+    });
+    carriage.add(crane, support);
+    // Built parked, so the floor's title is placed where the supports don't hide it.
+    carriage.position.x = X(STACKS.home.x);
+    this.scene.add(carriage);
+    return { ...this.lift(0.25 + 3 * TRACK_CRANE), carriage };
   }
 
   /**
@@ -715,7 +742,7 @@ export class World3D {
     this.scene.updateMatrixWorld();
     const toCamera = new THREE.Vector3(Math.sin(YAW) * Math.cos(ELEVATION), Math.sin(ELEVATION), Math.cos(YAW) * Math.cos(ELEVATION));
     const seen = (x: number, y: number) =>
-      [0, 0.5, 1].every((fx) =>
+      [0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1].every((fx) =>
         [0, 1].every((fy) => {
           const p = new THREE.Vector3(X(x + w * fx), 0.012, Z(y + h * fy));
           this.raycaster.set(p.clone().addScaledVector(toCamera, 60), toCamera.clone().negate());
@@ -962,7 +989,7 @@ export class World3D {
       rig.magnet.position.y = -drop;
       rig.chain.scale.y = Math.max(0.05, (drop - 0.25) / 1.1);
       if (rig.arm && rig.post) rig.arm.rotation.y = Math.atan2(-(X(c.pos.x) - X(rig.post.x)), -(Z(c.pos.y) - Z(rig.post.y)));
-      if (rig.bridge) rig.bridge.position.z = Z(c.pos.y);
+      if (rig.carriage) rig.carriage.position.x = X(c.pos.x);
     }
   }
 }

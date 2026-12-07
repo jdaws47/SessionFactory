@@ -12,10 +12,27 @@ export interface CraneCrates {
   free(at: Point, except: string): boolean;
 }
 
+export interface CraneOptions {
+  /** How fast the hook travels, px/s. */
+  speed?: number;
+  /** How quickly it gets up to speed and brakes, px/s². Without it, it starts and stops dead. */
+  accel?: number;
+  /** Seconds it pauses between moves. */
+  pause?: number;
+  /** Seconds to lower or raise the claw. */
+  clawSeconds?: number;
+  /**
+   * A jib crane's post. Its hook moves round the post (the arm swings) and along the arm (the trolley runs in or
+   * out), one at a time, so it orbits the post and never passes through it. Without one, it is a bridge crane.
+   */
+  pivot?: Point;
+}
+
 /**
- * Overhead bridge crane. Deliberately clunky: it moves one axis at a time (bridge along the rails, then the
- * trolley across), pauses between moves, and lowers, grabs and raises its claw at every pick and drop.
- * It works through jobs one at a time and parks at home when idle.
+ * Overhead crane. Deliberately clunky: it moves one axis at a time (a track crane: along its track, then
+ * the lift out along its arm; a jib crane: the arm round its post, then the trolley along the arm), pauses between moves,
+ * and lowers, grabs and raises its claw at every pick and drop. It works through jobs one at a time and parks at
+ * home when idle.
  */
 export class Crane {
   pos: Point;
@@ -26,15 +43,25 @@ export class Crane {
   private job: { id: string; to: Point } | null = null;
   private phase: Phase = 'idle';
   private timer = 0;
-  private axis: 'y' | 'x' = 'y';
+  private axis: Axis = 'y';
   private target: Point;
+  private readonly speed: number;
+  private readonly accel: number;
+  /** Speed along the current move, px/s. */
+  private vel = 0;
+  private readonly pause: number;
+  private readonly clawSeconds: number;
+  readonly pivot?: Point;
 
   constructor(
     readonly home: Point,
-    private readonly speed = 110,
-    private readonly pause = 0.25,
-    private readonly clawSeconds = 0.45,
+    { speed = 110, accel = Infinity, pause = 0.25, clawSeconds = 0.45, pivot }: CraneOptions = {},
   ) {
+    this.speed = speed;
+    this.accel = accel;
+    this.pause = pause;
+    this.clawSeconds = clawSeconds;
+    this.pivot = pivot;
     this.pos = { ...home };
     this.target = { ...home };
   }
@@ -165,12 +192,19 @@ export class Crane {
   }
 
   /**
-   * Empty, the bridge (y) moves first and the trolley (x) second; loaded, the trolley moves first and the bridge
-   * last, so a hanging load isn't swung along with the heavy bridge until it is lined up.
+   * A bridge crane: empty, the bridge moves first and the trolley second; loaded, the trolley moves first and the
+   * bridge last, so a hanging load isn't swung along with the heavy bridge until it is lined up. A jib crane swings
+   * with the trolley in as close to the post as the move takes it: heading in, the trolley runs in first and the arm
+   * swings after; heading out, the arm swings first and the trolley runs out after.
    */
   private headFor(target: Point, phase: Phase): void {
     this.target = { x: target.x, y: target.y };
-    this.axis = phase === 'carry' ? 'x' : 'y';
+    this.vel = 0;
+    if (this.pivot) {
+      const from = Math.hypot(this.pos.x - this.pivot.x, this.pos.y - this.pivot.y);
+      const to = Math.hypot(target.x - this.pivot.x, target.y - this.pivot.y);
+      this.axis = to < from ? 'reach' : 'turn';
+    } else this.axis = phase === 'carry' ? 'x' : 'y';
     this.phase = phase;
   }
 
@@ -182,13 +216,15 @@ export class Crane {
 
   /** Moves along one axis at a time, pausing when switching. Returns true on arrival. */
   private step(dt: number): boolean {
-    const key = this.axis;
+    if (this.pivot) return this.orbit(dt, this.pivot);
+    const key = this.axis as 'x' | 'y';
     const gap = this.target[key] - this.pos[key];
-    const move = this.speed * dt;
+    const move = this.stride(dt, Math.abs(gap));
     if (Math.abs(gap) > move) {
       this.pos = { ...this.pos, [key]: this.pos[key] + Math.sign(gap) * move };
       return false;
     }
+    this.vel = 0;
     this.pos = { ...this.pos, [key]: this.target[key] };
     const other = key === 'y' ? 'x' : 'y';
     if (this.pos[other] !== this.target[other]) {
@@ -198,4 +234,49 @@ export class Crane {
     }
     return true;
   }
+
+  /**
+   * How far it goes this frame with `left` px to go: speeding up towards full speed, and braking in time to stop at
+   * the end.
+   */
+  private stride(dt: number, left: number): number {
+    if (this.accel === Infinity) return this.speed * dt;
+    this.vel = Math.min(this.speed, this.vel + this.accel * dt, Math.sqrt(2 * this.accel * left));
+    return this.vel * dt;
+  }
+
+  /**
+   * A jib crane's move: it swings round the post (the hook keeps its distance and travels at its usual speed) or runs
+   * the trolley straight in or out along the arm, one at a time, pausing when switching. Returns true on arrival.
+   */
+  private orbit(dt: number, post: Point): boolean {
+    const polar = (p: Point) => ({ r: Math.hypot(p.x - post.x, p.y - post.y), a: Math.atan2(p.y - post.y, p.x - post.x) });
+    const now = polar(this.pos);
+    const to = polar(this.target);
+    const turn = Math.atan2(Math.sin(to.a - now.a), Math.cos(to.a - now.a));
+    const reach = to.r - now.r;
+    const at = (r: number, a: number) => ({ x: post.x + r * Math.cos(a), y: post.y + r * Math.sin(a) });
+    if (this.axis === 'turn' && Math.abs(turn) > ARRIVED / Math.max(now.r, 1)) {
+      const move = this.stride(dt, Math.abs(turn) * now.r);
+      this.pos = at(now.r, now.a + Math.sign(turn) * Math.min(Math.abs(turn), move / Math.max(now.r, 1)));
+      return false;
+    }
+    if (this.axis === 'reach' && Math.abs(reach) > ARRIVED) {
+      this.pos = at(now.r + Math.sign(reach) * Math.min(Math.abs(reach), this.stride(dt, Math.abs(reach))), now.a);
+      return false;
+    }
+    this.vel = 0;
+    const left = this.axis === 'turn' ? Math.abs(reach) > ARRIVED : Math.abs(turn) > ARRIVED / Math.max(now.r, 1);
+    if (left) {
+      this.axis = this.axis === 'turn' ? 'reach' : 'turn';
+      this.timer = this.pause;
+      return false;
+    }
+    this.pos = { ...this.target };
+    return true;
+  }
 }
+
+type Axis = 'x' | 'y' | 'turn' | 'reach';
+/** Close enough to count as there, px. */
+const ARRIVED = 0.01;

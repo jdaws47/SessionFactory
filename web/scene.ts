@@ -108,9 +108,9 @@ export class Scene {
   private beltOffset = new Map<string, number>();
   private running = new Set<string>(LOOP_SECTIONS);
   private lastCrates: CrateView[] = [];
-  private cranes = { storage: new Crane(YARD.home), freight: new Crane(FREIGHT.home) };
+  private cranes = { storage: new Crane(YARD.home, { pivot: YARD.post }), freight: new Crane(FREIGHT.home, { pivot: FREIGHT.post }) };
   readonly train = new Train();
-  private gantry = new Crane(STACKS.home, 260, 0.2, 0.35);
+  private gantry = new Crane(STACKS.home, { speed: 170, accel: 110, pause: 0.4, clawSeconds: 0.6 });
   private stacks = new Stacks();
   /** Warehouse gantry jobs in progress: storing a crate from the train, or fetching one for the train. */
   private gantryJobs = new Map<string, 'store' | 'fetch'>();
@@ -840,7 +840,8 @@ export class Scene {
         if (s.wagonSlot === undefined) s.wagonSlot = this.nextWagonSlot(id);
         this.gantry.request(id, train.wagonSpot(s.wagonSlot));
       }
-      if (!this.gantry.busy && !this.gantryJobs.size) {
+      // It goes as soon as the gantry has no more crates to move and its magnet is up, without waiting for it to park.
+      if (!this.gantryJobs.size && this.gantry.claw === 0) {
         // Crates coming home, or archived crates waiting at the freight station, call it back; otherwise an idle
         // train simply follows you to whichever page you're looking at.
         const bringingBack = train.cargo.some((id) => this.sprites.get(id)?.homeward);

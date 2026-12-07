@@ -353,6 +353,8 @@ export const FREIGHT = {
   /** Rails span the whole platform, just outside the belt legs, like the storage crane's. */
   rails: { left: 1294, right: 1518, top: 552, bottom: 726 },
   home: { x: 1406, y: 629 },
+  /** The jib crane's post, left of the transfer point and the wagon: its hook swings round it. */
+  post: { x: 1335, y: 630 },
 };
 
 /** Storage yard: belt along the top, crane field below. */
@@ -374,6 +376,8 @@ export const YARD = {
   rails: { left: 1115, right: 1435, top: 70, bottom: 346 },
   /** Where the crane parks between jobs: between the belt and the first row, over the transfer points. */
   home: { x: 1275, y: 292 },
+  /** The jib crane's post, in the middle of the yard between its columns: its hook swings round it. */
+  post: { x: 1275, y: 217 },
 };
 
 function freightStation(track: Track): CraneSlot[] {

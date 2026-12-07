@@ -8,7 +8,7 @@ export const WORLD_W = W * 2;
 /** The freight train shuttles along the rail between the freight station and the warehouse platform. */
 export const TRAIN = {
   factoryX: FREIGHT.wagon.x,
-  /** Pulled well in, clear of the gantry's left rail. */
+  /** Pulled well in, clear of the left end of the crane's track. */
   warehouseX: WAREHOUSE_X + 215,
   /** The wagon fits one crate snugly; an engine sits at each end. Half the whole train's length: */
   half: 108,
@@ -20,16 +20,28 @@ export const TRAIN = {
   accel: 140,
 };
 
-/** Warehouse floor: a gantry crane over a field of crate spots; once every spot is taken, crates pile up on them. */
+/** Warehouse floor: a crane on tracks over a field of crate spots; once every spot is taken, crates pile up on them. */
 const PLATFORM = { x: WAREHOUSE_X + 60, y: 40, w: W - 100, h: 830 };
+/**
+ * The crane runs on two tracks the full width of the platform, along its back and front edges, its arm spanning the
+ * field between a support on each: it reaches every spot (and the train) without swinging.
+ */
+const TRACK = { left: PLATFORM.x + 24, right: PLATFORM.x + PLATFORM.w - 24, back: PLATFORM.y + 22, front: PLATFORM.y + PLATFORM.h - 22 };
+/** Half a support's footprint, floor px (the kit crane's base at the scale world3d draws it). */
+const SUPPORT = { hw: 44, hd: 24 };
+/** Parks top-left in its own lane above the first row, the lift out along the arm clear of the crane's post. */
+const HOME = { x: TRACK.left + SUPPORT.hw, y: PLATFORM.y + 75 };
+const COLS = 10;
+const ROWS = 10;
+/** The field fills what the lift reaches: between the supports' ends of travel, and from below the parking lane to the front support. */
+const FIELD = { x: TRACK.left + SUPPORT.hw, y: HOME.y + 27, right: TRACK.right - SUPPORT.hw, bottom: TRACK.front - SUPPORT.hd - 4 };
 export const STACKS = {
   platform: PLATFORM,
-  /** Rails run the full platform so the gantry reaches every spot (and the train). */
-  rails: { left: PLATFORM.x + 24, right: PLATFORM.x + PLATFORM.w - 24, top: PLATFORM.y + 52, bottom: PLATFORM.y + PLATFORM.h - 14 },
-  /** Parks top-left in its own lane above the first row, short of the rail ends so the supports show past it. */
-  home: { x: PLATFORM.x + 70, y: PLATFORM.y + 75 },
-  /** Fills the building from the left wall below the parking lane; spots over the train's track are left out (see SPOTS). */
-  field: { x: PLATFORM.x + 44, y: 142, cols: 10, rows: 10, cw: 136, ch: 70 },
+  track: TRACK,
+  support: SUPPORT,
+  home: HOME,
+  /** Spots over the train's track are left out (see SPOTS). */
+  field: { x: FIELD.x, y: FIELD.y, cols: COLS, rows: ROWS, cw: (FIELD.right - FIELD.x) / COLS, ch: (FIELD.bottom - FIELD.y) / ROWS },
   /** Piles stand straight up in the 3D view, so a crate's floor spot is its stack's at every level; shown up to 4 high. */
   lift: 0,
   shownLevels: 4,

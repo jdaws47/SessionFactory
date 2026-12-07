@@ -8,6 +8,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 export const MODEL_NAMES = [
   'box-large',
   'cog-a',
+  'conveyor-bars-stripe',
   'conveyor-corner',
   'conveyor-sides',
   'crane',

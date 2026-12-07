@@ -490,6 +490,23 @@ describe('freight train and warehouse', () => {
     expect(scene.train.atFactory).toBe(true);
   });
 
+  it('a crate brought back sets off for the factory as soon as it is in the wagon, not once the gantry has parked', () => {
+    const scene = new Scene();
+    let a = crate('A', 'dock', 100);
+    serve(scene, [a], 1000);
+    a = { ...a, archived: true, archivedAt: 2000, zone: 'storage' };
+    serve(scene, [a], 2000);
+    step(scene, 120, () => st(scene, 'A').phase === 'yard');
+
+    serve(scene, [{ ...a, archived: false }], 3000);
+    step(scene, 120, () => scene.train.cargo.includes('A'));
+    step(scene, 30, () => scene.train.heading < 0);
+    expect(scene.train.heading).toBeLessThan(0);
+    expect(scene.inspect().gantry.busy).toBe(true);
+    // ...with the magnet already clear of the wagon.
+    expect(scene.inspect().gantry.claw).toBe(0);
+  });
+
   it('an idle train follows you to whichever page you are looking at', () => {
     const scene = new Scene();
     serve(scene, [], 1000);
@@ -546,9 +563,8 @@ describe('freight train and warehouse', () => {
 });
 
 describe('warehouse layout', () => {
-  it('keeps every crate spot inside the building, clear of the train at its stop and of the gantry rails', async () => {
+  it("keeps every crate spot within the crane's reach, clear of its supports and of the train at its stop", async () => {
     const { STACKS, SPOTS, TRAIN } = await import('../web/warehouse');
-    const p = STACKS.platform;
     const train = { left: TRAIN.warehouseX - TRAIN.half, right: TRAIN.warehouseX + TRAIN.half, top: TRAIN.railY - 34, bottom: TRAIN.railY + 42 };
     // The wagon fits a crate between the engines.
     expect(TRAIN.wagonW).toBeGreaterThanOrEqual(CRATE_W + 4);
@@ -557,17 +573,17 @@ describe('warehouse layout', () => {
     for (const c of SPOTS) {
       const clearOfTrain = c.x + CRATE_W / 2 < train.left || c.x - CRATE_W / 2 > train.right || c.y + CRATE_H / 2 < train.top || c.y - CRATE_H / 2 > train.bottom;
       expect(clearOfTrain).toBe(true);
-      expect(c.x - CRATE_W / 2).toBeGreaterThan(STACKS.rails.left + 4);
-      expect(c.x + CRATE_W / 2).toBeLessThan(STACKS.rails.right - 4);
-      expect(c.y + CRATE_H / 2).toBeLessThan(p.y + p.h);
-      // The parked gantry trolley (30px tall) sits above every crate, even at the top of a pile.
+      // The supports stop at the track ends, so the lift only gets within a support's half-width of them.
+      expect(c.x).toBeGreaterThanOrEqual(STACKS.track.left + STACKS.support.hw);
+      expect(c.x).toBeLessThanOrEqual(STACKS.track.right - STACKS.support.hw);
+      expect(c.y + CRATE_H / 2).toBeLessThan(STACKS.track.front - STACKS.support.hd);
+      // The parked lift (30px tall) sits above every crate, even at the top of a pile.
       const top = (STACKS.shownLevels - 1) * STACKS.lift;
       expect(c.y - CRATE_H / 2 - top).toBeGreaterThan(STACKS.home.y + 15);
-      expect(c.x - CRATE_W / 2 - top).toBeGreaterThan(STACKS.rails.left + 4);
     }
-    // ...and short of the rail ends, so the supports show past it.
-    expect(STACKS.home.y - 15).toBeGreaterThan(STACKS.rails.top);
-    // The train stops clear of the gantry's left rail.
-    expect(train.left).toBeGreaterThan(STACKS.rails.left + 10);
+    // ...and out along the arm, clear of the crane's post.
+    expect(STACKS.home.y - 15).toBeGreaterThan(STACKS.track.back + STACKS.support.hd);
+    // The train stops clear of the left end of the crane's track.
+    expect(train.left).toBeGreaterThan(STACKS.track.left + 10);
   });
 });
