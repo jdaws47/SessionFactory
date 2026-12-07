@@ -10,7 +10,8 @@ import { C, fillSquircle, RADIUS } from './paint';
 import { laid } from './laid';
 import { meshOf, model } from './models';
 import { HOPPER_FALL, type SceneView, type ViewCrate } from './scene';
-import { SPOTS, STACKS, TRAIN, WAREHOUSE_X, WORLD_W } from './warehouse';
+import { SPOTS, STACKS, WAREHOUSE_X, WORLD_W } from './warehouse';
+import { Tube, TUBE as TUBE_LINE, type TubeEnd } from './tube';
 
 /** Floor px per world unit: one conveyor piece is one unit wide, as a belt is 30px. */
 export const S = 30;
@@ -19,8 +20,8 @@ const BELT_SQUASH = 0.6;
 export const BELT_TOP = 0.4 * BELT_SQUASH;
 /** box-large is 0.55 tall (before CRATE_SCALE): one pile level. */
 export const LEVEL = 0.55 * 0.85;
-/** Height a crane carries a crate at, fully lifted (above any pile it passes over). */
-const CARRY = 1.9;
+/** Height a crane carries a crate at, fully lifted (above any pile it passes over, and the tube's mouths). */
+const CARRY = 2.7;
 /**
  * The warehouse crane is the kit's jib crane at TRACK_CRANE scale on tracks along the back and front of the
  * warehouse, its arm stretched across the whole field to a second support.
@@ -34,7 +35,7 @@ const ARM_END = 2.94;
  */
 const JIB = {
   storage: { post: YARD.post, scale: 1.6 },
-  freight: { post: FREIGHT.post, scale: 1.2 },
+  freight: { post: FREIGHT.post, scale: 1.6 },
 };
 const ELEVATION = THREE.MathUtils.degToRad(40);
 const YAW = THREE.MathUtils.degToRad(-28);
@@ -183,9 +184,6 @@ export class World3D {
   private readonly raycaster = new THREE.Raycaster();
   private readonly decals = new Map<string, { key: string; mesh: THREE.Mesh }>();
   private lastView?: SceneView;
-  /** Which way the train last moved (1 out to the warehouse), so cargo trails behind in the tube. */
-  private trainDir = 1;
-  private lastTrainX = 0;
   /** Floor footprints (px) of everything standing on the floor, which floor labels keep clear of. */
   private readonly obstacles: Rect[] = [];
   /** Everything that stands up from the floor and can hide a floor label from the camera. */
@@ -218,7 +216,7 @@ export class World3D {
     this.machinesBuild();
     this.hopper();
     this.operator();
-    this.rail();
+    this.tube();
     this.cranes = {
       storage: this.jib(JIB.storage.post, JIB.storage.scale),
       freight: this.jib(JIB.freight.post, JIB.freight.scale),
@@ -422,7 +420,8 @@ export class World3D {
     for (const y of [STACKS.track.back, STACKS.track.front]) this.obstacles.push({ x: STACKS.track.left, y: y - STACKS.support.hd, w: STACKS.track.right - STACKS.track.left, h: STACKS.support.hd * 2 });
     for (const p of SPOTS) this.obstacles.push(around(p, 20, 20));
     this.obstacles.push(HOPPER, { x: OPERATOR.x - 12, y: OPERATOR.y - 22, w: 74, h: 44 });
-    this.obstacles.push({ x: TRAIN.factoryX - STATION_HALF, y: TRAIN.wagonY - (TUBE * S) / 2, w: TRAIN.warehouseX - TRAIN.factoryX + STATION_HALF * 2, h: TUBE * S });
+    const { factory, warehouse } = TUBE_LINE.mouths;
+    this.obstacles.push({ x: factory.x - (TUBE * S) / 2, y: factory.y - (TUBE * S) / 2, w: warehouse.x - factory.x + TUBE * S, h: TUBE * S });
   }
 
   /**
@@ -553,41 +552,46 @@ export class World3D {
   }
 
   /**
-   * The freight line, pneumatic: a short belt at each stop (the freight station and the warehouse), where cranes load
-   * and unload, and the kit's glass tube between them, which archived crates float through, tumbling (the scene's
-   * train). The belts run as the train moves.
+   * The pneumatic tube: the kit's glass pipe from the freight station to the warehouse, with an upturned elbow at each
+   * end whose open mouth cranes drop crates into and catch them out of.
    */
-  private rail(): void {
-    for (const at of [TRAIN.factoryX, TRAIN.warehouseX]) {
-      const from = at - STATION_HALF;
-      const n = Math.round((STATION_HALF * 2) / S);
-      for (let k = 0; k < n; k++) {
-        const piece = put(model('conveyor-sides'), { x: from + (STATION_HALF * 2 / n) * (k + 0.5), y: TRAIN.wagonY });
-        piece.scale.set((STATION_HALF * 2) / n / S, BELT_SQUASH, 1);
-        this.scene.add(piece);
-      }
-      this.seamRuns.push({ a: { x: from, y: TRAIN.wagonY }, ux: 1, uy: 0, start: 0, end: STATION_HALF * 2, from: 0, travelled: (v) => v.train.x });
-    }
-    const [from, to] = TUBE_SPAN;
+  private tube(): void {
     let glass: THREE.Material | undefined;
     model('pipe-glass-large-long').traverse((o) => {
       if (o instanceof THREE.Mesh && (o.material as THREE.Material).transparent) glass = (o.material as THREE.MeshStandardMaterial).clone();
     });
     if (glass) glass.opacity = 0.3;
-    const n = Math.ceil((to - from) / (2 * S));
-    const each = (to - from) / n;
-    for (let k = 0; k < n; k++) {
-      const piece = put(model('pipe-glass-large-long'), { x: from + each * (k + 0.5), y: TRAIN.wagonY });
-      piece.scale.set(each / (2 * S), TUBE, TUBE);
-      // The kit's glass is nearly invisible from up here: a little more of it shows, and it throws no shadow.
+    // The kit's glass is nearly invisible from up here: a little more of it shows, and it throws no shadow.
+    const glaze = (piece: THREE.Object3D) =>
       piece.traverse((o) => {
         if (!(o instanceof THREE.Mesh) || !(o.material as THREE.Material).transparent) return;
         o.material = glass ?? o.material;
         o.castShadow = false;
       });
+    for (const end of ['factory', 'warehouse'] as const) {
+      // The kit's bend turned up on its end: its mouth (BEND.mouth along from its origin) points at the sky, and its
+      // other end runs back level into the straight pipe.
+      const m = TUBE_LINE.mouths[end];
+      const dir = end === 'factory' ? 1 : -1;
+      const elbow = model('pipe-glass-large-bend');
+      elbow.scale.setScalar(TUBE);
+      elbow.rotation.order = 'YXZ';
+      elbow.rotation.set(Math.PI / 2, end === 'factory' ? 0 : Math.PI, 0);
+      elbow.position.set(X(m.x) - dir * BEND.mouth * TUBE, TUBE / 2, Z(m.y) - (dir * TUBE) / 2);
+      glaze(elbow);
+      this.scene.add(elbow);
+    }
+    const [from, to] = TUBE_SPAN;
+    const n = Math.ceil((to - from) / (2 * S));
+    const each = (to - from) / n;
+    for (let k = 0; k < n; k++) {
+      const piece = put(model('pipe-glass-large-long'), { x: from + each * (k + 0.5), y: TUBE_LINE.mouths.factory.y });
+      piece.scale.set(each / (2 * S), TUBE, TUBE);
+      glaze(piece);
       this.scene.add(piece);
     }
   }
+
 
   /** The kit's chain and magnet, hung from `top`. */
   private lift(top: number): Pick<CraneRig, 'top' | 'lift' | 'chain' | 'magnet'> {
@@ -790,7 +794,7 @@ export class World3D {
     }
     let best: { id: string; d: number } | null = null;
     for (const c of view.crates) {
-      if (c.covered || c.falling || c.phase === 'cargo' || c.phase === 'toFreight') continue;
+      if (c.covered || c.falling || c.phase === 'tube' || c.phase === 'toFreight') continue;
       const p = this.toScreen({ x: c.x, y: c.y }, World3D.crateBase(c) + LEVEL / 2);
       const d = Math.hypot(p.x - screen.x, p.y - screen.y);
       if (d < PICK_RADIUS && (!best || d < best.d)) best = { id: c.id, d };
@@ -800,6 +804,8 @@ export class World3D {
 
   /** Where a crate's base sits in world units, from the scene's view of it. */
   static crateBase(c: ViewCrate): number {
+    // Hanging over one of the tube's mouths it never comes down: it is dropped in, or caught, in mid-air.
+    if (c.stands === 'mouth') return CARRY;
     const rest = (c.stands === 'floor' ? 0 : BELT_TOP) + c.level * LEVEL;
     // Blended by how far it is lifted: once up, what is under it (belt, floor, pile) no longer matters, so it never
     // jumps as the crane carries it from one to the other.
@@ -807,8 +813,6 @@ export class World3D {
   }
 
   render(view: SceneView, t: number, opts: { hover: string | null; selected: string | null }): void {
-    if (this.lastView && view.train.x !== this.lastTrainX) this.trainDir = Math.sign(view.train.x - this.lastTrainX);
-    this.lastTrainX = view.train.x;
     this.lastView = view;
     this.aim(view.camX);
     this.updateCrates(view, opts);
@@ -836,7 +840,7 @@ export class World3D {
         this.scene.add(o);
       }
       this.placeCrate(o, c);
-      o.userData.pickable = c.phase !== 'cargo' && c.phase !== 'toFreight' && !c.falling;
+      o.userData.pickable = c.phase !== 'tube' && c.phase !== 'toFreight' && !c.falling;
       const glow = c.id === opts.selected ? 0.55 : c.id === opts.hover ? 0.3 : 0;
       o.traverse((m) => {
         if (!(m instanceof THREE.Mesh)) return;
@@ -856,8 +860,8 @@ export class World3D {
 
   /**
    * Puts a crate where the view has it. Two are animated here: a new crate falls from above, tumbling, into the
-   * hopper's mouth and stays out of sight inside until it drops onto the belt below; and cargo floats through the
-   * freight tube, strung out in a line and tumbling.
+   * hopper's mouth and stays out of sight inside until it drops onto the belt below; and a crate rides the freight
+   * tube, tumbling.
    */
   private placeCrate(o: THREE.Object3D, c: ViewCrate): void {
     o.visible = true;
@@ -888,23 +892,26 @@ export class World3D {
       return;
     }
     const base = World3D.crateBase(c);
-    const [from, to] = TUBE_SPAN;
-    const edge = c.stands === 'wagon' && !c.held ? Math.max(0, Math.min(1, (c.x - from) / TUBE_EASE, (to - c.x) / TUBE_EASE)) : 0;
-    const k = edge * edge * (3 - 2 * edge);
-    if (!k) {
+    if (!c.tube) {
       o.position.set(X(c.x), base, Z(c.y));
       return;
     }
-    // In the tube: the pile spreads into a line behind the leading crate, each one bobbing and turning over.
-    const x = c.x - this.trainDir * c.level * TUBE_GAP * k;
-    const float = (TUBE * 0.5 - LEVEL / 2) + Math.sin(x / 40 + c.level * 2) * 0.08;
-    o.position.set(X(x), base + (float - base) * k, Z(c.y) + Z(TRAIN.wagonY - c.y) * k);
-    // Flips and rolls are whole turns from mouth to mouth, and the wiggle and the turn about the vertical fade out at
-    // the mouths, so a crate is upright and square again at either end.
+    // In the tube: down the sending elbow, along the straight run (wiggling, and now and then turning right over), and
+    // up and out of the far mouth into the waiting magnet, upright and square again at either end.
+    const d = c.tube.u * Tube.length;
+    const p = tubePoint(c.tube.to, d);
+    o.position.set(p.x, p.y - LEVEL / 2, p.z);
+    const [from, to] = TUBE_SPAN;
+    const run = Tube.length - TUBE_LINE.bend * 2;
+    const along = Math.max(0, Math.min(1, (d - TUBE_LINE.bend) / run));
+    const edge = Math.max(0, Math.min(1, (d - TUBE_LINE.bend) / TUBE_EASE, (Tube.length - TUBE_LINE.bend - d) / TUBE_EASE));
+    const k = edge * edge * (3 - 2 * edge);
+    if (!k) return;
+    const dir = c.tube.to === 'warehouse' ? 1 : -1;
+    const x = from + (to - from) * (dir > 0 ? along : 1 - along);
     const ride = tubeRideOf(c.id);
-    const u = (x - from) / (to - from);
     const wave = (w: { size: number; every: number; at: number }) => k * w.size * Math.sin(x / w.every + w.at);
-    spin(ride.roll * u * 2 * Math.PI + wave(ride.sway), k * ride.yaw * u, -this.trainDir * ride.flip * u * 2 * Math.PI + wave(ride.rock));
+    spin(ride.roll * along * 2 * Math.PI + wave(ride.sway), k * ride.yaw * along, -dir * ride.flip * along * 2 * Math.PI + wave(ride.rock));
   }
 
   private updateSeams(view: SceneView): void {
@@ -982,7 +989,9 @@ export class World3D {
       // The magnet sits on whatever it holds, or lowers from raised towards a crate on a belt when picking up.
       const held = c.holding ? view.crates.find((v) => v.id === c.holding) : undefined;
       const raised = rig.top - 1.4;
-      const clawY = held ? World3D.crateBase(held) + LEVEL : raised + (BELT_TOP + LEVEL - raised) * c.claw;
+      // Over one of the tube's mouths it never lowers: it waits there to catch a crate at the height it carries one.
+      const overMouth = Object.values(TUBE_LINE.mouths).some((m) => Math.abs(c.pos.x - m.x) < 1 && Math.abs(c.pos.y - m.y) < 1);
+      const clawY = held ? World3D.crateBase(held) + LEVEL : overMouth ? CARRY + LEVEL : raised + (BELT_TOP + LEVEL - raised) * c.claw;
       rig.lift.position.set(X(c.pos.x), rig.top, Z(c.pos.y));
       // The magnet's underside is 0.9 below its origin; the chain (1.1 long, from 0.25 down) stretches to reach it.
       const drop = rig.top - (clawY + 0.9);
@@ -1093,14 +1102,55 @@ function tubeRideOf(id: string) {
     sway: { size: 0.1 + 0.2 * next(), every: 50 + 50 * next(), at: next() * 6.28 },
   };
 }
-/** The freight tube: the kit's glass pipe at this scale (its bore clears a crate turning over in it). */
-const TUBE = 1.8;
-/** Half the belt at each freight stop, px; the tube runs between the two. */
-const STATION_HALF = 60;
-const TUBE_SPAN = [TRAIN.factoryX + STATION_HALF, TRAIN.warehouseX - STATION_HALF];
-/** Cargo rises into the tube over this many px, and floats this far apart, px. */
+/**
+ * The middle of a crate `d` px along a trip through the tube to `to`, world units: from over the sending mouth (at the
+ * height cranes carry crates) down into the elbow, round its bend, along the straight run, and round and up the other.
+ * Its elbows are the same length of trip each, TUBE_LINE.bend px, however long they are in world units.
+ */
+function tubePoint(to: TubeEnd, d: number): THREE.Vector3 {
+  const r = BEND.radius * TUBE;
+  const centre = TUBE / 2;
+  const top = CARRY + LEVEL / 2;
+  const z = Z(TUBE_LINE.mouths.factory.y);
+  // One elbow, from its mouth (t = 0, over it in the air) to where it levels out (t = 1), as x out from the mouth and height.
+  const elbow = (t: number) => {
+    const drop = top - (centre + r);
+    const arc = (Math.PI / 2) * r;
+    const s = t * (drop + arc);
+    if (s <= drop) return { out: 0, y: top - s };
+    const a = ((s - drop) / arc) * (Math.PI / 2);
+    return { out: r - r * Math.cos(a), y: centre + r - r * Math.sin(a) };
+  };
+  const sending = TUBE_LINE.mouths[to === 'warehouse' ? 'factory' : 'warehouse'];
+  const far = TUBE_LINE.mouths[to];
+  const dir = Math.sign(far.x - sending.x);
+  const bend = TUBE_LINE.bend;
+  const run = Tube.length - bend * 2;
+  if (d <= bend) {
+    const e = elbow(d / bend);
+    return new THREE.Vector3(X(sending.x) + dir * e.out, e.y, z);
+  }
+  if (d >= bend + run) {
+    const e = elbow((Tube.length - d) / bend);
+    return new THREE.Vector3(X(far.x) - dir * e.out, e.y, z);
+  }
+  const u = (d - bend) / run;
+  const a = X(sending.x) + dir * r;
+  const b = X(far.x) - dir * r;
+  return new THREE.Vector3(a + (b - a) * u, centre, z);
+}
+
+/** The freight tube: the kit's glass pipe at this scale (its bore clears a crate wiggling through it). */
+const TUBE = 1.3;
+/**
+ * The kit's pipe bend, in its own units: its centre line turns through a quarter circle of this radius, and its mouth
+ * is this far along from its origin. Turned up on end, its mouth opens BEND.radius + 0.5 above the floor (x TUBE).
+ */
+const BEND = { radius: 1.4, mouth: -0.4 };
+/** The tube's straight run, floor px: between where the elbows level out. */
+const TUBE_SPAN = [TUBE_LINE.mouths.factory.x + BEND.radius * TUBE * S, TUBE_LINE.mouths.warehouse.x - BEND.radius * TUBE * S];
+/** A crate rises into the tube over this many px: it wiggles and turns over only once it is in the straight run. */
 const TUBE_EASE = 90;
-const TUBE_GAP = 40;
 /** How rarely a crate flips end over end in the tube, and how rarely one that doesn't does a barrel roll. */
 const TUBE_RIDE = { flip: 0.12, roll: 0.1 };
 /** Platforms with a wall along their far edge, which carries their title. */

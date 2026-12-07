@@ -341,19 +341,20 @@ function dockLine(): ZoneNet {
 
 /**
  * Freight station: the belt runs across the upper platform with its stop dead centre; a small magnetic
- * crane lowers crates into the wagon on the tracks below (and lifts them back out).
+ * crane drops crates into the tube's mouth below (and catches them as they shoot back out).
  */
 export const FREIGHT = {
   busY: 582,
-  /** Rightmost on the bottom row, so the train can run straight out to the warehouse. */
+  /** Rightmost on the bottom row, so the tube can run straight out to the warehouse. */
   inX: 1483,
   outX: 1329,
   transfer: { x: 1406, y: 582 },
-  wagon: { x: 1406, y: 676 },
+  /** The tube's mouth, an upturned elbow (see tube.ts). */
+  mouth: { x: 1406, y: 676 },
   /** Rails span the whole platform, just outside the belt legs, like the storage crane's. */
   rails: { left: 1294, right: 1518, top: 552, bottom: 726 },
   home: { x: 1406, y: 629 },
-  /** The jib crane's post, left of the transfer point and the wagon: its hook swings round it. */
+  /** The jib crane's post, left of the transfer point and the mouth: its hook swings round it. */
   post: { x: 1335, y: 630 },
 };
 
@@ -382,7 +383,7 @@ export const YARD = {
 
 function freightStation(track: Track): CraneSlot[] {
   const s = track.project(FREIGHT.transfer);
-  return [{ kind: 'crane', pos: FREIGHT.wagon, pickup: FREIGHT.transfer, drop: FREIGHT.transfer, pickupS: s, dropS: s }];
+  return [{ kind: 'crane', pos: FREIGHT.mouth, pickup: FREIGHT.transfer, drop: FREIGHT.transfer, pickupS: s, dropS: s }];
 }
 
 function craneYard(track: Track): CraneSlot[] {

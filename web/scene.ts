@@ -1,9 +1,10 @@
 import type { CrateView } from '../src/shared/types';
 import { BELT_SPEED, FREIGHT, fromHopper, fromLoop, leaveDockFrom, onwardFrom, HOPPER_DROP, LOOP, NET, type SlotRef, type Track, travel, type Waypoint, YARD } from './belts';
-import { type Area, CRATE_H, CRATE_W, HOPPER, type Point, TRAIN_Y } from './layout';
+import { type Area, CRATE_H, CRATE_W, HOPPER, type Point } from './layout';
 import { Crane } from './crane';
 import { CELL, cellNear, CELLS, CONFLICTS, REACH_X, REACH_Y, routeCells, SAFE } from './cells';
-import { STACKS, stackCentre, Stacks, stackSpot, Train, TRAIN, WAREHOUSE_X } from './warehouse';
+import { STACKS, stackCentre, Stacks, stackSpot, WAREHOUSE_X } from './warehouse';
+import { Tube, TUBE, type TubeEnd } from './tube';
 import { awaitingReply, type MachineMode, modeOf, sectionKey } from './paint';
 
 /** One crate as the 3D view draws it (see Scene.view). */
@@ -16,8 +17,13 @@ export interface ViewCrate {
   /** Pile level it sits at (0 = bottom), and how far a crane has lifted it (0..1). */
   level: number;
   lift: number;
-  /** What it rests on: a belt, the floor (storage yard, warehouse) or the wagon. */
-  stands: 'belt' | 'floor' | 'wagon';
+  /**
+   * What it rests on: a belt or the floor (storage yard, warehouse); 'mouth' on a crane over one of the tube's mouths
+   * (it hangs there in the air); 'tube' on a trip through the tube (see `tube`).
+   */
+  stands: 'belt' | 'floor' | 'mouth' | 'tube';
+  /** On a trip through the tube: how far along it is (0 over the sending mouth, 1 over the far one) and where to. */
+  tube?: { u: number; to: TubeEnd };
   phase: Phase;
   moving: boolean;
   held: boolean;
@@ -35,7 +41,7 @@ export interface SceneView {
   /** In draw order (lifted crates last). */
   crates: ViewCrate[];
   cranes: Record<'storage' | 'freight' | 'gantry', Crane>;
-  train: Train;
+  tube: Tube;
   machines: { pos: Point; crate?: CrateView; mode: MachineMode; asked: boolean }[];
   /** How far a belt section has run, px. */
   travelled: (track: Track, section: number) => number;
@@ -45,13 +51,14 @@ export interface SceneView {
 }
 
 /**
- * A crate's lifecycle. 'floor': on the factory floor. 'toFreight': archived and on its way to the train (belts, freight
- * crane). 'cargo': riding the train. 'yard': parked on a warehouse stack. Unloaded at the factory it is 'floor' again.
+ * A crate's lifecycle. 'floor': on the factory floor. 'toFreight': archived and on its way to the tube (belts, freight
+ * crane). 'tube': in the tube (from being dropped into a mouth until it is caught at the other end). 'yard': parked on
+ * a warehouse stack. Caught at the factory it is 'floor' again.
  */
-export type Phase = 'floor' | 'toFreight' | 'cargo' | 'yard';
+export type Phase = 'floor' | 'toFreight' | 'tube' | 'yard';
 
-/** Off the factory floor for good: on the train or in the warehouse. */
-const away = (s: Sprite): boolean => s.phase === 'cargo' || s.phase === 'yard';
+/** Off the factory floor for good: in the tube or in the warehouse. */
+const away = (s: Sprite): boolean => s.phase === 'tube' || s.phase === 'yard';
 
 interface Leg {
   path: Waypoint[];
@@ -70,10 +77,8 @@ export interface Sprite {
   next?: Leg;
   /** Where the crate is in its life: see Phase. */
   phase: Phase;
-  /** Brought back while on the train or in the warehouse: rides the train home, then heads for `at`. */
+  /** Brought back while in the tube or the warehouse: comes home through the tube, then heads for `at`. */
   homeward?: boolean;
-  /** Fixed place in the wagon while riding the train, so crates don't shuffle when another is unloaded. */
-  wagonSlot?: number;
   pileRank: number;
   pileSize: number;
   /** When it came to rest where it is, as a running count (undefined while moving or lifted). */
@@ -90,8 +95,6 @@ export interface Sprite {
 
 /** Seconds a new crate takes to fall into the hopper and come out onto the intake belt under it. */
 export const HOPPER_FALL = 2.9;
-/** Seconds the train waits after its last crate is loaded (or unloaded) before setting off. */
-const TRAIN_DWELL = 1;
 /** A crate held up this long (a full lap of the loop takes about 20s) is reported as a likely gridlock. */
 const GRIDLOCK_SECONDS = 60;
 /** The main loop's sections, every one always running. */
@@ -109,10 +112,10 @@ export class Scene {
   private running = new Set<string>(LOOP_SECTIONS);
   private lastCrates: CrateView[] = [];
   private cranes = { storage: new Crane(YARD.home, { pivot: YARD.post }), freight: new Crane(FREIGHT.home, { pivot: FREIGHT.post }) };
-  readonly train = new Train();
+  readonly tube = new Tube();
   private gantry = new Crane(STACKS.home, { speed: 170, accel: 110, pause: 0.4, clawSeconds: 0.6 });
   private stacks = new Stacks();
-  /** Warehouse gantry jobs in progress: storing a crate from the train, or fetching one for the train. */
+  /** Warehouse gantry jobs in progress: storing a crate caught from the tube, or fetching one to drop into it. */
   private gantryJobs = new Map<string, 'store' | 'fetch'>();
   /** Camera position along the two-screen world (0 = factory, WAREHOUSE_X = warehouse). */
   camX = 0;
@@ -131,7 +134,7 @@ export class Scene {
     this.relayout(first);
   }
 
-  /** Sends every crate to the spot and pile place the server gave it; archived crates go by train (see below). */
+  /** Sends every crate to the spot and pile place the server gave it; archived crates go by tube (see below). */
   private relayout(first = false): void {
     const crates = this.lastCrates;
     for (const c of crates) {
@@ -147,7 +150,7 @@ export class Scene {
         this.sprites.delete(id);
         this.stacks.remove(id);
         this.gantryJobs.delete(id);
-        this.train.cargo = this.train.cargo.filter((cid) => cid !== id);
+        if (this.tube.trip?.id === id) this.tube.clear();
         for (const crane of [...Object.values(this.cranes), this.gantry]) crane.cancel(id);
         this.release(id);
         this.release(`crane:${id}`);
@@ -158,6 +161,8 @@ export class Scene {
         s.pileSize = 1;
       } else if (c.archived && s.homeward) {
         s.homeward = false;
+        // Not fetched yet: it stays on its stack. (Once the gantry has it, it goes home and comes straight back.)
+        if (s.phase === 'yard' && this.gantryJobs.get(id) === 'fetch' && this.gantry.cancel(id)) this.abortTrip(id);
       }
     }
     // Archived crates the floor has never seen (first load, history import) are already in the warehouse.
@@ -175,8 +180,8 @@ export class Scene {
     return p?.area === 'warehouse' ? p.slot : undefined;
   }
 
-  /** Called when the view should follow the train (set by main so the UI updates too). */
-  onFollowTrain?: (where: 'factory' | 'warehouse') => void;
+  /** Called when the view should follow a crate through the tube (set by main so the UI updates too). */
+  onFollow?: (where: 'factory' | 'warehouse') => void;
 
   /** The simulation's live state, for tests and debugging. Not for the UI: it reads crates through setCrates(). */
   inspect() {
@@ -185,6 +190,7 @@ export class Scene {
       gantryJobs: this.gantryJobs as ReadonlyMap<string, 'store' | 'fetch'>,
       cranes: this.cranes,
       gantry: this.gantry,
+      tube: this.tube,
       drawOrder: () => this.drawOrder(),
       pileOffset: (s: Sprite) => this.pileOffset(s),
       covered: (s: Sprite) => this.covered(s),
@@ -211,13 +217,12 @@ export class Scene {
           at = stackCentre(w.index);
           level = Math.min(w.level, STACKS.shownLevels - 1);
         }
-      } else if (holder && this.gantryJobs.has(id) && !this.overWagon(at)) {
+      } else if (holder && this.gantryJobs.has(id) && !this.overMouth(at)) {
         // On the gantry over the warehouse floor: lowered onto (or lifted off) its stack.
         const w = this.stacks.where(id);
         level = w ? Math.min(w.level, STACKS.shownLevels - 1) : 0;
-      } else if (s.phase === 'cargo' || (holder && s.wagonSlot !== undefined)) {
-        // In the wagon (or being lowered into it): crates stack up in loading order.
-        level = Math.min(s.wagonSlot ?? 0, 3);
+      } else if (s.phase === 'tube' && !holder) {
+        level = 0;
       } else if (!holder) {
         level = s.lift ?? this.pileLevel(s);
       } else {
@@ -225,10 +230,16 @@ export class Scene {
         level = s.dropLift ?? s.lift ?? 0;
       }
       const near = (p: Point) => Math.abs(p.x - at.x) < 2 && Math.abs(p.y - at.y) < 2;
-      const overWagon = this.overWagon(at);
-      const onGantry = !!holder && this.gantryJobs.has(id) && !overWagon;
-      const stands: ViewCrate['stands'] =
-        overWagon || (s.phase === 'cargo' && !onGantry) ? 'wagon' : onGantry || s.phase === 'yard' || NET.storage.slots.some((slot) => near(slot.pos)) ? 'floor' : 'belt';
+      const overMouth = !!holder && this.overMouth(at);
+      const onGantry = !!holder && this.gantryJobs.has(id) && !overMouth;
+      const trip = this.tube.trip?.id === id && s.phase === 'tube' && !holder ? this.tube.trip : undefined;
+      const stands: ViewCrate['stands'] = trip
+        ? 'tube'
+        : overMouth
+          ? 'mouth'
+          : onGantry || s.phase === 'yard' || NET.storage.slots.some((slot) => near(slot.pos))
+            ? 'floor'
+            : 'belt';
       const parked = !moving && !holder;
       crates.push({
         id,
@@ -245,12 +256,13 @@ export class Scene {
         under: parked && s.phase === 'floor' ? this.restingPileMates(s).filter((o) => o.pileRank > s.pileRank).length : 0,
         faded: !!q && s.phase === 'yard' && ![c.label, c.jiraKey].some((f) => f?.toLowerCase().includes(q)),
         falling: (s.falling ?? 0) / HOPPER_FALL,
+        tube: trip && { u: trip.d / Tube.length, to: trip.to },
       });
     }
     return {
       crates,
       cranes: { storage: this.cranes.storage, freight: this.cranes.freight, gantry: this.gantry },
-      train: this.train,
+      tube: this.tube,
       machines: this.machineStates().map((m) => ({ pos: m.pos, crate: m.crate, mode: modeOf(m.crate), asked: awaitingReply(m.crate) })),
       travelled: (track, section) => this.beltOffset.get(sectionKey(track, section)) ?? 0,
       camX: this.camX,
@@ -259,12 +271,12 @@ export class Scene {
     };
   }
 
-  private overWagon(p: Point): boolean {
-    return Math.abs(p.x - this.train.x) < TRAIN.wagonW / 2 && Math.abs(p.y - TRAIN.wagonY) < CRATE_H;
+  private overMouth(p: Point): boolean {
+    return Object.values(TUBE.mouths).some((m) => Math.abs(p.x - m.x) < CRATE_W / 2 && Math.abs(p.y - m.y) < CRATE_H / 2);
   }
 
-  /** A recalled crate's train has left the warehouse while you watched; follow it once it crosses the page edge. */
-  private followHome = false;
+  /** A recalled crate shot out of the warehouse while you watched; follow it once it crosses the page edge. */
+  private followHome: string | null = null;
   /** Counts crates coming to rest (see Sprite.settled). */
   private arrivals = 0;
 
@@ -272,10 +284,10 @@ export class Scene {
     this.camTarget = where === 'factory' ? 0 : WAREHOUSE_X;
   }
 
-  /** Whether a point (world coordinates) is on the train, wherever it is. */
-  onTrain(p: Point): boolean {
-    const x = this.train.x;
-    return p.x > x - TRAIN.half && p.x < x + TRAIN.half && p.y > TRAIN_Y - 36 && p.y < TRAIN_Y + 32;
+  /** Whether a point (world coordinates) is on the tube, between its mouths. */
+  onTube(p: Point): boolean {
+    const { factory, warehouse } = TUBE.mouths;
+    return p.x > factory.x - 30 && p.x < warehouse.x + 30 && Math.abs(p.y - factory.y) < 30;
   }
 
   get onWarehouse(): boolean {
@@ -295,7 +307,7 @@ export class Scene {
       if (instant) {
         s = { ...pos, at: to, currentTo: to, path: [], phase: 'floor', pileRank, pileSize };
       } else if (c.reactivationCount > 0) {
-        s = { x: FREIGHT.wagon.x, y: FREIGHT.wagon.y, at: to, currentTo: to, path: travel({ zone: 'freight', slot: 0 }, to), phase: 'floor', pileRank, pileSize };
+        s = { x: FREIGHT.mouth.x, y: FREIGHT.mouth.y, at: to, currentTo: to, path: travel({ zone: 'freight', slot: 0 }, to), phase: 'floor', pileRank, pileSize };
       } else {
         s = { x: HOPPER_DROP.x, y: HOPPER.y + HOPPER.h / 2, at: to, currentTo: to, path: fromHopper(to), phase: 'floor', pileRank, pileSize, falling: HOPPER_FALL };
       }
@@ -303,7 +315,15 @@ export class Scene {
       return;
     }
     if (away(s)) {
-      // In the warehouse or on the train: it comes home by train first (see updateWarehouse()).
+      // In the warehouse or the tube: it comes home through the tube first (see updateTube()).
+      s.at = to;
+      s.homeward = true;
+      s.pileRank = pileRank;
+      s.pileSize = pileSize;
+      return;
+    }
+    if (s.phase === 'toFreight' && this.tube.trip?.id === c.id && this.heldBy(c.id)) {
+      // Already on the crane to the tube: it goes through to the warehouse and comes straight back.
       s.at = to;
       s.homeward = true;
       s.pileRank = pileRank;
@@ -311,9 +331,9 @@ export class Scene {
       return;
     }
     if (s.phase === 'toFreight') {
-      // Still on its way to freight: just turn it round (and give up any place it had in the wagon).
+      // Still on its way to freight: just turn it round (giving up the tube, if it had it).
+      if (this.tube.trip?.id === c.id) this.abortTrip(c.id);
       s.phase = 'floor';
-      s.wagonSlot = undefined;
     }
     s.pileRank = pileRank;
     s.pileSize = pileSize;
@@ -323,27 +343,15 @@ export class Scene {
   /** Sends a sprite to a slot along the belts, after finishing the trip it is already on. */
   /**
    * Where a crane should set a crate down: on top of whatever is already there, so it lands where it will stay.
-   * Wagon crates get their place in the wagon now; crates for a factory pile are lowered onto its top.
+   * Crates for a factory pile are lowered onto its top.
    */
-  private dropPoint(id: string, s: Sprite, p: Point, intoWagon: boolean): Point {
-    if (intoWagon) {
-      if (s.wagonSlot === undefined) s.wagonSlot = this.nextWagonSlot(id);
-      return this.train.wagonSpot(s.wagonSlot);
-    }
+  private dropPoint(id: string, s: Sprite, p: Point): Point {
     const spot = NET[s.at.zone].slots[s.at.slot];
     if (s.path.length !== 1 || spot.pos.x !== p.x || spot.pos.y !== p.y) return p;
     const below = [...this.sprites.entries()].filter(([oid, o]) => oid !== id && o.phase === 'floor' && !o.path.length && !o.next && o.at.zone === s.at.zone && o.at.slot === s.at.slot).length;
     const k = Math.min(below, 3);
     s.dropLift = k;
     return { x: p.x - k * 6, y: p.y - k * 6 };
-  }
-
-  /** The lowest wagon place not taken by a crate in the wagon or one on its way into it. */
-  private nextWagonSlot(id: string): number {
-    const taken = new Set([...this.sprites.entries()].filter(([oid, o]) => oid !== id && o.wagonSlot !== undefined).map(([, o]) => o.wagonSlot));
-    let n = 0;
-    while (taken.has(n)) n++;
-    return n;
   }
 
   /**
@@ -372,6 +380,22 @@ export class Scene {
     return undefined;
   }
 
+  /**
+   * The route with the hop into the crane yard it is bound for (from waypoint `from` on) left out, riding on past the
+   * yard to `to` instead, when that yard's crane gives up the job. Undefined when there is no such hop ahead.
+   */
+  private ridePast(s: Sprite, to: SlotRef, from: number): Waypoint[] | undefined {
+    if (s.currentTo.zone === to.zone) return undefined;
+    const into = NET[s.currentTo.zone].slots[s.currentTo.slot];
+    if (into.kind !== 'crane') return undefined;
+    const craneAt = s.path.findIndex((w, i) => i >= from && w.crane === s.currentTo.zone && w.x === into.pos.x && w.y === into.pos.y);
+    if (craneAt < 0) return undefined;
+    const kept = s.path.slice(0, craneAt);
+    const onward = onwardFrom(s.currentTo.zone, into.pickupS, to);
+    if (!joins(s, kept, onward) || !this.craneFor(s.currentTo.zone).cancel(this.idOf(s))) return undefined;
+    return [...kept, ...onward];
+  }
+
   private go(s: Sprite, to: SlotRef): void {
     const same = (a: SlotRef, b: SlotRef) => a.zone === b.zone && a.slot === b.slot;
     const id = this.idOf(s);
@@ -379,6 +403,15 @@ export class Scene {
     // lift goes ahead and the crate sets off from where it is put down.
     const waitingFor = s.path[0]?.crane;
     if (this.heldBy(id) || (waitingFor && !this.craneFor(waitingFor).cancel(id))) {
+      // Bound for a crane yard further on (a crate turned round on its way to the tube): it rides past that yard.
+      const past = same(s.currentTo, to) ? undefined : this.ridePast(s, to, 1);
+      if (past) {
+        s.path = past;
+        s.next = undefined;
+        s.currentTo = to;
+        s.at = to;
+        return;
+      }
       s.next = same(s.currentTo, to) ? undefined : { path: travel(s.currentTo, to), to };
       s.at = to;
       return;
@@ -417,15 +450,11 @@ export class Scene {
       }
     }
     // On the way into a crane yard (storage or freight) but not craned in yet: skip the hop and ride on.
-    const craneAt = s.currentTo.zone !== to.zone ? s.path.findIndex((w) => w.crane) : -1;
-    const hop = craneAt >= 0 ? s.path[craneAt] : undefined;
-    const into = NET[s.currentTo.zone].slots[s.currentTo.slot];
-    const onward = hop && into.kind === 'crane' ? onwardFrom(s.currentTo.zone, into.pickupS, to) : [];
-    if (hop && into.kind === 'crane' && hop.x === into.pos.x && hop.y === into.pos.y && joins(s, s.path.slice(0, craneAt), onward) && this.craneFor(s.currentTo.zone).cancel(id)) {
+    const past = this.ridePast(s, to, 0);
+    if (past) {
       this.release(`crane:${id}`);
-      s.path = [...s.path.slice(0, craneAt), ...onward];
+      s.path = past;
       s.dropLift = undefined;
-      if (!away(s)) s.wagonSlot = undefined;
       s.next = undefined;
       s.currentTo = to;
       s.at = to;
@@ -478,7 +507,7 @@ export class Scene {
   /** Why each crate could not move on the last frame (the crates or cranes holding the cells it needs), for debugging. */
   lastBlockers = new Map<string, Set<string>>();
 
-  /** The belt cell under a crate standing on a belt (not held by a crane, not in the wagon or warehouse). */
+  /** The belt cell under a crate standing on a belt (not held by a crane, not in the tube or warehouse). */
   private occupiedCell(id: string, s: Sprite): number | undefined {
     if (away(s) || this.heldBy(id)) return undefined;
     if (s.path.length && !s.path[0].crane) {
@@ -661,10 +690,9 @@ export class Scene {
         }
         const p = s.path[0];
         if (p.crane) {
-          // Wait (belt stopped) until the crane comes over, picks the crate up and sets it down. Crates for the
-          // wagon also wait for the train to be at the freight station.
-          const intoWagon = p.crane === 'freight' && p.x === FREIGHT.wagon.x && p.y === FREIGHT.wagon.y;
-          if (!intoWagon || this.train.atFactory) this.craneFor(p.crane).request(id, this.dropPoint(id, s, p, intoWagon));
+          // Wait (belt stopped) until the crane comes over, picks the crate up and sets it down (or drops it into the
+          // tube, once the tube is free for it: see free() below).
+          this.craneFor(p.crane).request(id, this.dropPoint(id, s, p));
           break;
         }
         const dx = p.x - s.x;
@@ -689,13 +717,12 @@ export class Scene {
       else if (resting && s.settled === undefined) {
         s.settled = ++this.arrivals;
       }
-      if (s.phase === 'toFreight' && !s.path.length && !s.next && !this.heldBy(id) && this.train.atFactory) {
-        // Lowered into the wagon: it is cargo now (and no longer part of any factory pile).
-        s.phase = 'cargo';
+      if (s.phase === 'toFreight' && !s.path.length && !s.next && !this.heldBy(id) && this.tube.trip?.id === id) {
+        // Dropped into the tube's mouth: it falls in (and is no longer part of any factory pile).
+        s.phase = 'tube';
         s.pileRank = 0;
         s.pileSize = 1;
-        this.train.cargo.push(id);
-        this.train.idle = 0;
+        this.tube.load(id);
       }
     }
     const crates = {
@@ -707,8 +734,6 @@ export class Scene {
       done: (id: string) => {
         this.release(`crane:${id}`);
         const s = this.sprites.get(id);
-        // Lifted out of the wagon: its place there is free again.
-        if (s && s.phase === 'floor' && s.wagonSlot !== undefined) s.wagonSlot = undefined;
         if (s?.dropLift !== undefined && s.path[0]) {
           // Set down on top of a pile: it rests at the pile's spot, drawn at the height it was lowered to.
           Object.assign(s, { x: s.path[0].x, y: s.path[0].y, lift: s.dropLift, dropLift: undefined });
@@ -716,6 +741,8 @@ export class Scene {
         if (s?.path[0]?.crane) s.path.shift();
       },
       free: (to: Point, except: string) => {
+        // Into the tube: only once the tube is free to take it all the way to the warehouse.
+        if (to.x === TUBE.mouths.factory.x && to.y === TUBE.mouths.factory.y) return this.reserveTrip(except, 'warehouse');
         // Setting a crate down on a belt: the crane claims that belt cell first, like a crate riding onto it would.
         const cell = cellNear(to);
         if (cell !== undefined) {
@@ -734,18 +761,16 @@ export class Scene {
           if (oid === except || this.heldBy(oid) || away(o)) return false;
           // (Belt spots are claimed above.) A crate passing by on a belt is not in the way; only one sitting there is.
           if ((o.path.length || o.next) && !o.path[0]?.crane) return false;
-          // Crates already stacked in the same pile spot (or the wagon) don't stop the crane adding another.
-          // Set down in the wagon (where it is put, not why: a crate brought back mid-lift still lands there first).
-          const intoWagon = Math.abs(to.x - FREIGHT.wagon.x) < TRAIN.wagonW / 2 && Math.abs(to.y - FREIGHT.wagon.y) < CRATE_H;
-          // Anything standing in the wagon is part of its pile, including a crate waiting there to be lifted out.
-          const inWagon = o.wagonSlot !== undefined || (Math.abs(o.x - FREIGHT.wagon.x) < TRAIN.wagonW / 2 && Math.abs(o.y - FREIGHT.wagon.y) < CRATE_H / 2);
-          const pileMate = (mine && !o.path.length && !o.next && o.at.zone === mine.zone && o.at.slot === mine.slot) || (intoWagon && inWagon);
+          // Crates already stacked in the same pile spot don't stop the crane adding another.
+          const pileMate = mine && !o.path.length && !o.next && o.at.zone === mine.zone && o.at.slot === mine.slot;
           return !pileMate && Math.abs(o.x - at.x) < CRATE_W - 6 && Math.abs(o.y - at.y) < CRATE_H - 6;
         });
       },
+      ready: (id: string) => this.caughtReady(id),
+      letGo: (id: string) => this.catcherWaiting(id),
     };
     for (const crane of Object.values(this.cranes)) crane.update(dt, crates);
-    this.updateWarehouse(dt);
+    this.updateTube(dt);
     const gap = this.camTarget - this.camX;
     this.camX = Math.abs(gap) < 0.5 ? this.camTarget : this.camX + gap * Math.min(1, dt * 5);
   }
@@ -767,98 +792,86 @@ export class Scene {
   }
 
   /**
-   * The train and the warehouse gantry. At the freight station the train unloads crates coming home and takes on
-   * archived ones; once loading stops it runs to the warehouse, where the gantry stacks its cargo and loads any
-   * crates being brought back; then it returns.
+   * Takes the tube for a crate a crane is about to bring to one of its mouths, so the crane at the far end can come
+   * and wait to catch it. A crate heading home will be set down on the freight station's belt, so that spot is
+   * claimed now too, or it waits.
    */
-  private updateWarehouse(dt: number): void {
-    const train = this.train;
-    train.update(dt);
-    train.cargo = train.cargo.filter((id) => this.sprites.has(id));
-    const taken = new Set(train.cargo.map((id) => this.sprites.get(id)!.wagonSlot).filter((n) => n !== undefined));
-    for (const id of train.cargo) {
-      const s = this.sprites.get(id)!;
-      if (s.wagonSlot === undefined) {
-        let n = 0;
-        while (taken.has(n)) n++;
-        s.wagonSlot = n;
-        taken.add(n);
+  private reserveTrip(id: string, to: TubeEnd): boolean {
+    const trip = this.tube.trip;
+    if (trip) return trip.id === id;
+    if (to === 'factory') {
+      const cell = cellNear(FREIGHT.transfer)!;
+      const who = `crane:${id}`;
+      if (!this.cellFree(cell, who, this.owners())) return false;
+      this.claims.set(who, new Set([cell]));
+      this.cranes.freight.request(id, FREIGHT.transfer, { from: TUBE.mouths.factory });
+    } else {
+      this.stacks.place(id, this.warehouseSpot(id));
+      this.gantryJobs.set(id, 'store');
+      this.gantry.request(id, this.stacks.spotOf(id)!, { from: TUBE.mouths.warehouse });
+    }
+    return this.tube.reserve(id, to);
+  }
+
+  /** Gives up a trip no crane has picked its crate up for yet: the far crane stops waiting, and any place kept for it goes. */
+  private abortTrip(id: string): void {
+    const trip = this.tube.trip;
+    if (trip?.id !== id || trip.state !== 'reserved') return;
+    this.tube.clear();
+    if (trip.to === 'warehouse') {
+      this.gantry.cancel(id);
+      this.gantryJobs.delete(id);
+      this.stacks.remove(id);
+    } else {
+      this.cranes.freight.cancel(id);
+      this.release(`crane:${id}`);
+      this.gantryJobs.delete(id);
+    }
+  }
+
+  /** Whether a crate a crane waits to catch over a mouth has shot out of it. */
+  /** Whether a crate bound for the tube may be let go over its mouth: only once the far crane waits to catch it. */
+  private catcherWaiting(id: string): boolean {
+    const trip = this.tube.trip;
+    if (trip?.id !== id || trip.state !== 'reserved') return true;
+    return (trip.to === 'warehouse' ? this.gantry : this.cranes.freight).waitingFor === id;
+  }
+  private caughtReady(id: string): boolean {
+    return this.tube.trip?.id === id && this.tube.trip.state === 'out';
+  }
+
+  /**
+   * The tube and the warehouse gantry. A crate in the tube is fired once the crane at the far end is waiting over the
+   * mouth, and is caught as it shoots out: the gantry stacks it, or the freight crane sets it on the belt home. Crates
+   * brought back are fetched off their stacks and dropped into the warehouse mouth.
+   */
+  private updateTube(dt: number): void {
+    const tube = this.tube;
+    tube.update(dt);
+    const trip = tube.trip;
+    const s = trip && this.sprites.get(trip.id);
+    if (trip && !s) tube.clear();
+    else if (trip && s) {
+      const catcher = trip.to === 'warehouse' ? this.gantry : this.cranes.freight;
+      if (s.phase === 'tube' && !this.heldBy(trip.id)) Object.assign(s, tube.where());
+      if (trip.state === 'out' && catcher.holding === trip.id) {
+        tube.clear();
+        this.caught(trip.id, s, trip.to);
       }
-      if (!this.heldBy(id)) Object.assign(s, train.wagonSpot(s.wagonSlot));
     }
     for (const [id, s] of this.sprites) {
-      if (s.phase !== 'yard' || this.heldBy(id)) continue;
-      const spot = this.stacks.spotOf(id);
-      if (spot) Object.assign(s, spot);
+      if (s.phase !== 'yard' || !s.homeward || this.gantryJobs.has(id)) continue;
+      this.gantryJobs.set(id, 'fetch');
+      this.gantry.request(id, TUBE.mouths.warehouse);
+    }
+    const followed = this.followHome ? this.sprites.get(this.followHome) : undefined;
+    if (!followed || !this.onWarehouse) this.followHome = null;
+    else if (followed.x < WAREHOUSE_X) {
+      this.followHome = null;
+      this.onFollow?.('factory');
     }
 
-    const onTheWay = [...this.sprites.values()].some((s) => s.phase === 'toFreight');
-    if (train.atFactory) {
-      // Unload from the top of the wagon's pile, one crate at a time: the next comes off once the last one has been
-      // lifted out (its crane hop is done).
-      const lifting = [...this.sprites.values()].some((s) => !away(s) && s.path[0]?.crane === 'freight' && Math.hypot(s.x - FREIGHT.wagon.x, s.y - FREIGHT.wagon.y) < 30);
-      const top = [...train.cargo].reverse().find((cid) => this.sprites.get(cid)?.homeward);
-      // It comes out over the transfer point, so a crate waiting there to go into the wagon goes in first. Deciding to
-      // unload claims the transfer point for the crane straight away, so nothing rides onto it meanwhile.
-      const transferBusy = [...this.sprites.values()].some((s) => !away(s) && Math.hypot(s.x - FREIGHT.transfer.x, s.y - FREIGHT.transfer.y) < CRATE_H);
-      const claimTransfer = (id: string) => {
-        const cell = cellNear(FREIGHT.transfer)!;
-        if (!this.cellFree(cell, `crane:${id}`, this.owners())) return false;
-        this.claims.set(`crane:${id}`, new Set([cell]));
-        return true;
-      };
-      for (const id of lifting || transferBusy || !top || !claimTransfer(top) ? [] : [top]) {
-        // Home: the freight crane lifts it out of the wagon onto the belt, and it heads for its spot.
-        const s = this.sprites.get(id)!;
-        // It keeps its wagon place until the crane has lifted it out, so nothing is set down on it meanwhile.
-        Object.assign(s, { phase: 'floor', homeward: false });
-        // The freight crane lifts it from where it sits in the wagon.
-        s.path = [{ x: s.x, y: s.y }, ...travel({ zone: 'freight', slot: 0 }, s.at).slice(1)];
-        s.next = undefined;
-        s.currentTo = s.at;
-        train.cargo = train.cargo.filter((cid) => cid !== id);
-      }
-      const wagonBusy = [...this.sprites.entries()].some(([id, s]) => !away(s) && (this.heldBy(id) === this.cranes.freight || Math.hypot(s.x - FREIGHT.wagon.x, s.y - FREIGHT.wagon.y) < 12));
-      const fetchWaiting = [...this.sprites.values()].some((s) => s.phase === 'yard' && s.homeward);
-      const work = train.cargo.length > 0 || fetchWaiting;
-      const stillUnloading = train.cargo.some((cid) => this.sprites.get(cid)?.homeward);
-      if (!onTheWay && !wagonBusy && !stillUnloading && ((work && train.idle > TRAIN_DWELL) || (!work && this.onWarehouse))) train.goTo('warehouse');
-    }
-
-    if (train.atWarehouse) {
-      // Unload from the top of the wagon's pile: last loaded, first off.
-      for (const id of [...train.cargo].reverse()) {
-        const s = this.sprites.get(id)!;
-        if (s.homeward || this.gantryJobs.has(id)) continue;
-        this.stacks.place(id, this.warehouseSpot(id));
-        this.gantryJobs.set(id, 'store');
-        this.gantry.request(id, this.stacks.spotOf(id)!);
-      }
-      for (const [id, s] of this.sprites) {
-        if (s.phase !== 'yard' || !s.homeward || this.gantryJobs.has(id)) continue;
-        this.gantryJobs.set(id, 'fetch');
-        if (s.wagonSlot === undefined) s.wagonSlot = this.nextWagonSlot(id);
-        this.gantry.request(id, train.wagonSpot(s.wagonSlot));
-      }
-      // It goes as soon as the gantry has no more crates to move and its magnet is up, without waiting for it to park.
-      if (!this.gantryJobs.size && this.gantry.claw === 0) {
-        // Crates coming home, or archived crates waiting at the freight station, call it back; otherwise an idle
-        // train simply follows you to whichever page you're looking at.
-        const bringingBack = train.cargo.some((id) => this.sprites.get(id)?.homeward);
-        const needed = bringingBack || onTheWay;
-        if ((needed && train.idle > TRAIN_DWELL) || (!train.cargo.length && !this.onWarehouse)) {
-          train.goTo('factory');
-          // Recalls are usually one at a time: follow the crate home (once the train is mostly off this page).
-          this.followHome = bringingBack && this.onWarehouse;
-        }
-      }
-    }
-    if (this.followHome && (!this.onWarehouse || train.heading >= 0)) this.followHome = false;
-    if (this.followHome && train.x < WAREHOUSE_X) {
-      this.followHome = false;
-      this.onFollowTrain?.('factory');
-    }
-
+    const mouth = TUBE.mouths.warehouse;
     this.gantry.update(dt, {
       get: (id) => this.sprites.get(id),
       move: (id, p) => {
@@ -870,20 +883,35 @@ export class Scene {
         this.gantryJobs.delete(id);
         const s = this.sprites.get(id);
         if (!s) return;
-        if (job === 'store') {
-          s.phase = 'yard';
-          s.wagonSlot = undefined;
-          train.cargo = train.cargo.filter((cid) => cid !== id);
-          // Brought back while it was being stacked: it waits for the next fetch.
-        } else if (job === 'fetch') {
+        if (job === 'fetch') {
+          // Let go over the mouth: it falls into the tube for home.
           this.stacks.remove(id);
-          s.phase = 'cargo';
-          train.cargo.push(id);
+          s.phase = 'tube';
+          tube.load(id);
+          if (this.onWarehouse) this.followHome = id;
         }
-        train.idle = 0;
       },
-      free: () => true,
+      // Into the tube: only once the tube is free to take it all the way home.
+      free: (to, id) => to.x !== mouth.x || to.y !== mouth.y || this.reserveTrip(id, 'factory'),
+      ready: (id) => this.caughtReady(id),
+      letGo: (id) => this.catcherWaiting(id),
     });
+  }
+
+  /** A crate shot out of the tube is in a crane's magnet: in the warehouse it goes on its stack; home, onto the belt. */
+  private caught(id: string, s: Sprite, at: TubeEnd): void {
+    if (at === 'warehouse') {
+      s.phase = 'yard';
+      return;
+    }
+    const freight = { zone: 'freight' as const, slot: 0 };
+    if (this.crates.get(id)?.archived) {
+      // Archived again on the way home: set down on the belt, it goes straight back into the tube.
+      Object.assign(s, { phase: 'toFreight', homeward: false, at: freight, currentTo: freight, path: [{ ...FREIGHT.transfer, crane: 'freight' }, { ...FREIGHT.mouth, crane: 'freight' }], next: undefined });
+      return;
+    }
+    // Set down on the belt, it carries on to its spot.
+    Object.assign(s, { phase: 'floor', homeward: false, currentTo: s.at, path: travel(freight, s.at).slice(1), next: undefined });
   }
 
   private drawOrder(): [string, Sprite][] {
@@ -891,8 +919,6 @@ export class Scene {
     const key = ([id, s]: [string, Sprite]) => {
       const w = s.phase === 'yard' && !this.heldBy(id) ? this.stacks.where(id) : undefined;
       if (w) return stackSpot(w.index, 0).y + w.level * 0.01;
-      // Crates in the wagon pile up too: the floor of the wagon, then loading order (last loaded in front).
-      if (s.phase === 'cargo' && !this.heldBy(id)) return TRAIN.wagonY + (s.wagonSlot ?? 0) * 0.01;
       // Crates resting in a factory pile share its spot's depth, so the pile's own order (last placed in front) decides.
       const resting = s.phase === 'floor' && !s.path.length && !s.next && !this.heldBy(id);
       return resting ? NET[s.at.zone].slots[s.at.slot].pos.y : s.y;
@@ -917,7 +943,7 @@ export class Scene {
   /** How high in its pile a crate should sit, in levels (0 = on the floor). */
   private pileLevel(s: Sprite): number {
     const moving = s.path.length > 0 || !!s.next;
-    // Only crates parked in a factory pile spot stack up; archived crates (train, warehouse) never do.
+    // Only crates parked in a factory pile spot stack up; archived crates (tube, warehouse) never do.
     // Rank 0 is the crate placed last, on top: the pile rises from the first one placed (shown up to 4 high).
     return moving || away(s) ? 0 : Math.max(0, Math.min(s.pileSize - 1, 3) - s.pileRank);
   }

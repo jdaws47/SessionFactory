@@ -142,6 +142,46 @@ describe('storage crane', () => {
   });
 });
 
+describe('catching', () => {
+  it('waits lowered at the pickup point until the crate is ready, then grabs it there and carries it on', () => {
+    const w = world({ x: 900, y: 900 });
+    let ready = false;
+    const api = { ...w.api, ready: () => ready };
+    const crane = new Crane(HOME);
+    crane.request('c', { x: 300, y: 200 }, { from: { x: 100, y: 0 } });
+    run(crane, api, 10);
+    expect(crane.pos).toEqual({ x: 100, y: 0 });
+    expect(crane.waitingFor).toBe('c');
+    expect(crane.holding).toBeNull();
+    // The crate turns up where the crane is waiting.
+    w.crates.set('c', { x: 100, y: 0 });
+    ready = true;
+    run(crane, api, 1);
+    expect(crane.holding).toBe('c');
+    expect(crane.waitingFor).toBeNull();
+    run(crane, api, 20);
+    expect(w.crates.get('c')).toEqual({ x: 300, y: 200 });
+    expect(w.finished).toEqual(['c']);
+  });
+});
+
+describe('letting go', () => {
+  it('hovers over the drop point with the crate until it may let go', () => {
+    const w = world({ x: 100, y: 0 });
+    let may = false;
+    const api = { ...w.api, letGo: () => may };
+    const crane = new Crane(HOME);
+    crane.request('c', { x: 300, y: 200 });
+    run(crane, api, 20);
+    expect(crane.holding).toBe('c');
+    expect(crane.pos).toEqual({ x: 300, y: 200 });
+    may = true;
+    run(crane, api, 5);
+    expect(crane.holding).toBeNull();
+    expect(w.finished).toEqual(['c']);
+  });
+});
+
 describe('jib crane', () => {
   const POST = { x: 300, y: 100 };
   const JIB_HOME = { x: 300, y: 180 };

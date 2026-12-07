@@ -319,19 +319,19 @@ describe('screen bounds', () => {
 });
 
 describe('freight station layout', () => {
-  it('centres the belt stop, the wagon and the crane between the belt legs, with rails clear of them', async () => {
+  it('centres the belt stop, the tube mouth and the crane between the belt legs, with rails clear of them', async () => {
     const { FREIGHT } = await import('../web/belts');
     const centre = (FREIGHT.inX + FREIGHT.outX) / 2;
     expect((FREIGHT.inX + FREIGHT.outX) / 2).toBe(centre);
     expect(FREIGHT.transfer.x).toBe(centre);
-    expect(FREIGHT.wagon.x).toBe(centre);
+    expect(FREIGHT.mouth.x).toBe(centre);
     expect((FREIGHT.rails.left + FREIGHT.rails.right) / 2).toBe(centre);
     for (const rail of [FREIGHT.rails.left, FREIGHT.rails.right]) {
       for (const leg of [FREIGHT.inX, FREIGHT.outX]) expect(Math.abs(rail - leg) - 4 - 15).toBeGreaterThanOrEqual(4);
     }
   });
 
-  it('archived crates are craned from the belt into the wagon', () => {
+  it('archived crates are craned from the belt into the tube', () => {
     const pts = travel({ zone: 'dock', slot: 0 }, { zone: 'freight', slot: 0 });
     expect(pts[pts.length - 1]).toMatchObject({ crane: 'freight' });
   });

@@ -1,11 +1,14 @@
-/** A made-up floor for snapshots (every zone in use, both kinds of jam). No real sessions. */
+/**
+ * A made-up floor for snapshots (every zone in use, both kinds of jam). No real sessions. `change` edits the crates
+ * before they are placed (to archive one, or bring one back).
+ */
 import { assignPlacements } from '../src/server/placement';
 import type { CrateView } from '../src/shared/types';
 
 export const DEMO_NOW = 1_800_000_000_000;
 const MIN = 60_000;
 
-export function demoCrates(): CrateView[] {
+export function demoCrates(change: (c: CrateView) => CrateView = (c) => c): CrateView[] {
   let n = 0;
   const crate = (label: string, zone: CrateView['zone'], over: Partial<CrateView> = {}): CrateView => {
     const id = `snap-${n++}`;
@@ -28,6 +31,7 @@ export function demoCrates(): CrateView[] {
     crate('site data query', 'storage'),
     crate('shipped thing', 'dock', { archived: true, archivedAt: DEMO_NOW - MIN }),
   ];
-  const placed = assignPlacements(crates, DEMO_NOW);
-  return crates.map((c) => ({ ...c, placement: placed.get(c.id) }));
+  const changed = crates.map(change);
+  const placed = assignPlacements(changed, DEMO_NOW);
+  return changed.map((c) => ({ ...c, placement: placed.get(c.id) }));
 }

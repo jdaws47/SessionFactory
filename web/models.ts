@@ -17,6 +17,7 @@ export const MODEL_NAMES = [
   'hopper-square',
   'machine',
   'machine-window',
+  'pipe-glass-large-bend',
   'pipe-glass-large-long',
   'pipe-large-long',
   'piston-round',

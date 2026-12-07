@@ -88,7 +88,7 @@ function drawLabels(ctx: CanvasRenderingContext2D, world: World3D, view: SceneVi
   }
 
   for (const c of view.crates) {
-    if (c.covered || c.falling || c.phase === 'cargo' || c.phase === 'toFreight') continue;
+    if (c.covered || c.falling || c.phase === 'tube' || c.phase === 'toFreight') continue;
     tags.push({ id: c.id, ...tag(ctx, world, view, c, c.id === opts.hover, c.id === opts.selected) });
   }
   ctx.restore();

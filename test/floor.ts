@@ -73,7 +73,7 @@ export function runFloor(seed: number, count = 12, every = 70, { archive = false
     const riding = new Map<string, { x: number; y: number; key: string }>();
     for (const [id, s] of internals.sprites) {
       const target = s.path[0] ?? s.next?.path[0];
-      if (!target?.track || target.crane || lifted.has(id) || s.phase === 'cargo' || s.phase === 'yard') continue;
+      if (!target?.track || target.crane || lifted.has(id) || s.phase === 'tube' || s.phase === 'yard') continue;
       riding.set(id, { x: s.x, y: s.y, key: sectionKey(target.track, target.track.sectionOf(target.track.project(s))) });
     }
     const ran = new Map(internals.beltOffset);
@@ -86,7 +86,7 @@ export function runFloor(seed: number, count = 12, every = 70, { archive = false
       if (moved > 1e-6 && (Math.abs(belt - BELT_SPEED * dt) > 1e-6 || moved > belt + 1e-6)) offBelt = `${id} moved ${moved.toFixed(2)}px on ${was.key}, which ran ${belt.toFixed(2)}px, at frame ${f}`;
     }
     const nowHeld = held();
-    const list = [...internals.sprites.entries()].filter(([id, s]) => !nowHeld.has(id) && s.phase !== 'cargo' && s.phase !== 'yard');
+    const list = [...internals.sprites.entries()].filter(([id, s]) => !nowHeld.has(id) && s.phase !== 'tube' && s.phase !== 'yard');
     for (let i = 0; i < list.length; i++) {
       for (let j = i + 1; j < list.length; j++) {
         const [ia, a] = list[i];
@@ -99,9 +99,7 @@ export function runFloor(seed: number, count = 12, every = 70, { archive = false
         const stacked = Math.abs(a.x - b.x) < 1 && Math.abs(a.y - b.y) < 1;
         if (sameSpot || stacked || landing(a, b) || landing(b, a)) piled.add(key);
         if (o === 0) piled.delete(key);
-        // Crates set down in the wagon sit in its pile.
-        const inWagon = (s: Sprite) => Math.abs(s.x - 1406) < 20 && Math.abs(s.y - 673) < 20;
-        if (piled.has(key) || (inWagon(a) && inWagon(b))) continue;
+        if (piled.has(key)) continue;
         if (o > 0.1) overlapFrames++;
         if (o > worst) {
           worst = o;
@@ -110,10 +108,10 @@ export function runFloor(seed: number, count = 12, every = 70, { archive = false
       }
     }
     for (const [id, sp] of internals.sprites) {
-      // Nothing ever jumps: a frame's move is at most the fastest belt/crane/train speed allows.
+      // Nothing ever jumps: a frame's move is at most the fastest belt or crane speed allows.
       const before = prev.get(id);
       const moved = before ? Math.hypot(sp.x - before.x, sp.y - before.y) : 0;
-      if (before && sp.phase !== 'cargo' && sp.phase !== 'yard') worstJump = Math.max(worstJump, moved);
+      if (before && sp.phase !== 'tube' && sp.phase !== 'yard') worstJump = Math.max(worstJump, moved);
       prev.set(id, { x: sp.x, y: sp.y });
     }
   }

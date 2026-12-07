@@ -10,6 +10,17 @@ export interface CraneCrates {
   done(id: string): void;
   /** Whether nothing but `except` sits at this point. */
   free(at: Point, except: string): boolean;
+  /** Whether a crate the crane is waiting to catch (see Crane.request's `from`) has arrived. Always, without it. */
+  ready?(id: string): boolean;
+  /** Whether the crane may let go of the crate it holds yet. Always, without it. */
+  letGo?(id: string): boolean;
+}
+
+interface Job {
+  id: string;
+  to: Point;
+  /** Where to pick it up, if not where it is now: the crane waits there, lowered, until it is ready. */
+  from?: Point;
 }
 
 export interface CraneOptions {
@@ -39,8 +50,8 @@ export class Crane {
   /** 0 = claw raised, 1 = fully lowered. */
   claw = 0;
   holding: string | null = null;
-  private queue: { id: string; to: Point }[] = [];
-  private job: { id: string; to: Point } | null = null;
+  private queue: Job[] = [];
+  private job: Job | null = null;
   private phase: Phase = 'idle';
   private timer = 0;
   private axis: Axis = 'y';
@@ -80,9 +91,15 @@ export class Crane {
     return this.phase !== 'idle';
   }
 
-  request(id: string, to: Point): void {
+  /** Queues a move to `to`. With `from`, it picks the crate up there, catching it when it arrives. */
+  request(id: string, to: Point, { from }: { from?: Point } = {}): void {
     if (this.job?.id === id || this.queue.some((j) => j.id === id)) return;
-    this.queue.push({ id, to: { x: to.x, y: to.y } });
+    this.queue.push({ id, to: { x: to.x, y: to.y }, from: from && { x: from.x, y: from.y } });
+  }
+
+  /** The crate it is waiting for, lowered at its pickup point, until the crate is ready to grab. */
+  get waitingFor(): string | null {
+    return this.phase === 'grab' && !this.holding ? this.job!.id : null;
   }
 
   /**
@@ -93,7 +110,7 @@ export class Crane {
     if (this.holding === id) return false;
     this.queue = this.queue.filter((j) => j.id !== id);
     if (this.job?.id === id) {
-      if (this.phase !== 'settle' && this.phase !== 'travel' && this.phase !== 'lower') return false;
+      if (this.phase !== 'settle' && this.phase !== 'travel' && this.phase !== 'lower' && this.phase !== 'grab') return false;
       this.job = null;
       this.claw = 0;
       this.timer = 0;
@@ -116,7 +133,7 @@ export class Crane {
         if (this.queue.length) this.startNext(crates);
         break;
       case 'settle': {
-        const at = this.job && crates.get(this.job.id);
+        const at = this.job && (this.job.from ?? crates.get(this.job.id));
         if (!at) return this.goHome();
         this.headFor(at, 'travel');
         break;
@@ -131,6 +148,7 @@ export class Crane {
         }
         break;
       case 'grab':
+        if (this.job!.from && crates.ready && !crates.ready(this.job!.id)) break;
         this.holding = this.job!.id;
         this.phase = 'lift';
         break;
@@ -142,8 +160,8 @@ export class Crane {
         if (this.holding) crates.move(this.holding, this.pos);
         break;
       case 'drop':
-        // Never set a crate down on top of another: hover until the spot is clear.
-        if (this.claw === 0 && !crates.free(this.job!.to, this.job!.id)) {
+        // Never set a crate down on top of another, or let go before it may: hover until it can.
+        if (this.claw === 0 && (!crates.free(this.job!.to, this.job!.id) || (crates.letGo && !crates.letGo(this.job!.id)))) {
           this.timer = this.pause;
           break;
         }

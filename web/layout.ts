@@ -32,7 +32,6 @@ export const CRATE_H = 32;
 export const HOPPER: Rect = { x: 113, y: 150, w: 64, h: 64 };
 export const MACHINE_W = 112;
 export const MACHINE_H = 64;
-export const TRAIN_Y = 688;
 /** The operator stands below the dock's return lane, under the front spot (clear of the entrance's turn down). */
 export const OPERATOR: Point = { x: DOCK_FRONT_X, y: 742 };
 
@@ -102,10 +101,10 @@ function contents(area: Area): Rect[] {
       return [
         ...belts,
         { x: FREIGHT.rails.left - 4, y: FREIGHT.rails.top - 6, w: FREIGHT.rails.right - FREIGHT.rails.left + 8, h: FREIGHT.rails.bottom - FREIGHT.rails.top + 12 },
-        // Wagon with an engine at each end.
-        { x: FREIGHT.wagon.x - 108, y: TRAIN_Y - 34, w: 216, h: 76 },
-        // Floor beyond the tracks, where the station's title can be seen.
-        { x: FREIGHT.rails.left, y: TRAIN_Y + 42, w: FREIGHT.rails.right - FREIGHT.rails.left, h: 30 },
+        // The tube's mouth and the tube running out of it.
+        { x: FREIGHT.mouth.x - 108, y: FREIGHT.mouth.y - 22, w: 216, h: 76 },
+        // Floor beyond the tube, where the station's title can be seen.
+        { x: FREIGHT.rails.left, y: FREIGHT.mouth.y + 54, w: FREIGHT.rails.right - FREIGHT.rails.left, h: 30 },
       ];
   }
 }

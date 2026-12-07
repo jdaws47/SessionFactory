@@ -43,7 +43,7 @@ function onPage(e: MouseEvent): Point {
   return { x: (e.clientX - r.left) / scale, y: (e.clientY - r.top) / scale };
 }
 
-/** The floor point under the pointer, for the train, the freight station and the hopper. */
+/** The floor point under the pointer, for the tube, the freight station and the hopper. */
 function toFloor(e: MouseEvent): Point {
   return world.toFloor(onPage(e), 0);
 }
@@ -57,7 +57,7 @@ canvas.addEventListener('mousemove', (e) => {
   const p = toFloor(e);
   hover = overlay.hit(onPage(e)) ?? world.pick(onPage(e));
   overHopper = !hover && !!state?.features.terminals && onHopper(e);
-  const overTarget = hover || overHopper || scene.onTrain(p) || inRect(p, AREAS.freight);
+  const overTarget = hover || overHopper || scene.onTube(p) || inRect(p, AREAS.freight);
   canvas.style.cursor = overTarget ? 'pointer' : 'default';
   ui.showTooltip(hover ? (state?.crates.find((c) => c.id === hover) ?? null) : null, e.clientX, e.clientY);
 });
@@ -73,8 +73,8 @@ canvas.addEventListener('click', (e) => {
   const id = overlay.hit(onPage(e)) ?? world.pick(onPage(e));
   if (id && state?.crates.find((c) => c.id === id)?.archived) ui.openStack(scene.stackOf(id), e.clientX, e.clientY);
   else if (id) ui.select(id);
-  // The train takes you across in either direction; the freight station leads to the warehouse.
-  else if (scene.onTrain(p)) (scene.onWarehouse ? ui.showFactory() : ui.openWarehouse());
+  // The tube takes you across in either direction; the freight station leads to the warehouse.
+  else if (scene.onTube(p)) (scene.onWarehouse ? ui.showFactory() : ui.openWarehouse());
   else if (inRect(p, AREAS.freight)) ui.openWarehouse();
   else if (state?.features.terminals && onHopper(e)) ui.openNewSession();
   else ui.select(null);
@@ -119,7 +119,7 @@ canvas.addEventListener(
 );
 
 ui.onPan = (where) => scene.panTo(where);
-scene.onFollowTrain = (where) => (where === 'factory' ? ui.showFactory() : ui.openWarehouse());
+scene.onFollow = (where) => (where === 'factory' ? ui.showFactory() : ui.openWarehouse());
 ui.onSearch = (q) => (scene.highlight = q);
 
 window.addEventListener('resize', resize);
