@@ -17,7 +17,9 @@ import { Tube, TUBE as TUBE_LINE, type TubeEnd } from './tube';
 export const S = 30;
 /** Belts are the kit's conveyors flattened a little; crates ride on top. */
 const BELT_SQUASH = 0.6;
-export const BELT_TOP = 0.4 * BELT_SQUASH;
+/** Belts run this far above the floor, world units, on posts (see SUPPORT). */
+const BELT_LIFT = 0.15;
+export const BELT_TOP = BELT_LIFT + 0.4 * BELT_SQUASH;
 /** box-large is 0.55 tall (before CRATE_SCALE): one pile level. */
 export const LEVEL = 0.55 * 0.85;
 /** Height a crane carries a crate at, fully lifted (above any pile it passes over, and the tube's mouths). */
@@ -53,6 +55,8 @@ export const KIT = {
   /** A shade darker than the kit's belt surface (#9898bd). */
   seam: '#7a7aa3',
   ground: '#26243a',
+  /** The sides of a platform's slab, a shade darker than its floor tiles. */
+  slab: '#4b4c7c',
   groundDark: '#2a2840',
   purple: '#5d5f9a',
   lavender: '#9ea3d6',
@@ -189,6 +193,10 @@ export class World3D {
   /** Everything that stands up from the floor and can hide a floor label from the camera. */
   private occluders: THREE.Object3D[] = [];
   private floorTiles?: THREE.Object3D;
+  /** The platforms' floors, px: a junction standing off them gets legs down to the ground. */
+  private floorRects: Rect[] = [];
+  /** Posts under the belts and junctions, built as one instanced mesh. */
+  private readonly posts: THREE.Matrix4[] = [];
   private groundMesh?: THREE.Object3D;
   /**
    * Machine lamps: grey when off, pale lavender while working; when the machine needs you, the colour of the
@@ -210,8 +218,8 @@ export class World3D {
     this.camera = new THREE.OrthographicCamera(-W / S / 2, W / S / 2, H / S / 2, -H / S / 2, -200, 400);
     this.lights();
     this.ground();
-    this.platforms([...Object.values(AREAS), STACKS.platform]);
-    this.backWalls(WALLED.map((a) => AREAS[a]));
+    const walled = this.backWalls([...WALLED.map((a) => AREAS[a]), STACKS.platform]);
+    this.platforms([...Object.values(AREAS), STACKS.platform].map((r) => walled.get(r) ?? r));
     this.belts();
     this.machinesBuild();
     this.hopper();
@@ -264,16 +272,20 @@ export class World3D {
   private ground(): void {
     const g = new THREE.Mesh(new THREE.PlaneGeometry(WORLD_W / S + 80, H / S + 80), mat(KIT.ground));
     g.rotation.x = -Math.PI / 2;
-    g.position.set(WORLD_W / S / 2, -0.02, H / S / 2);
+    g.position.set(WORLD_W / S / 2, -SLAB - 0.02, H / S / 2);
     g.receiveShadow = true;
     this.groundMesh = g;
     this.scene.add(g);
   }
 
-  /** Platforms are the kit's floor tiles, stretched a little so a whole number of them fills each one. */
+  /**
+   * Platforms are solid slabs SLAB deep, standing on the ground, topped with the kit's floor tiles (stretched a little
+   * so a whole number of them fills each one).
+   */
   private platforms(rects: Rect[]): void {
     const floor = meshOf('floor');
     const tiles: THREE.Matrix4[] = [];
+    const shades: number[] = [];
     const q = new THREE.Quaternion();
     for (const r of rects) {
       const nx = Math.max(1, Math.round(X(r.w)));
@@ -282,17 +294,31 @@ export class World3D {
       const td = Z(r.h) / nz;
       for (let i = 0; i < nx; i++) for (let k = 0; k < nz; k++) {
         tiles.push(new THREE.Matrix4().compose(new THREE.Vector3(X(r.x) + tw * (i + 0.5), 0.004, Z(r.y) + td * (k + 0.5)), q, new THREE.Vector3(tw, 1, td)));
+        shades.push((Math.floor(i / PLATE) + Math.floor(k / PLATE)) % 2 ? PLATE_SHADE : 1);
       }
     }
+    this.floorRects = rects;
     const mesh = new THREE.InstancedMesh(floor.geometry, floor.material, tiles.length);
-    tiles.forEach((t, i) => mesh.setMatrixAt(i, t));
+    tiles.forEach((t, i) => {
+      mesh.setMatrixAt(i, t);
+      mesh.setColorAt(i, new THREE.Color(shades[i], shades[i], shades[i]));
+    });
     mesh.receiveShadow = true;
-    this.floorTiles = mesh;
-    this.scene.add(mesh);
+    const slabs = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), mat(KIT.slab), rects.length);
+    rects.forEach((r, i) => slabs.setMatrixAt(i, new THREE.Matrix4().compose(new THREE.Vector3(X(r.x + r.w / 2), -SLAB / 2, Z(r.y + r.h / 2)), q, new THREE.Vector3(X(r.w), SLAB, Z(r.h)))));
+    slabs.castShadow = true;
+    slabs.receiveShadow = true;
+    const group = new THREE.Group().add(mesh, slabs);
+    this.floorTiles = group;
+    this.scene.add(group);
   }
 
-  /** A wall of the kit's wall pieces along the far edge of each back platform, with a corner at each end: it hides nothing, and carries its title. */
-  private backWalls(rects: Rect[]): void {
+  /**
+   * A wall of the kit's wall pieces along the far edge of each back platform, with a corner at each end: it hides
+   * nothing, and carries its title. Returns each platform grown to take in its wall, so the floor runs under it.
+   */
+  private backWalls(rects: Rect[]): Map<Rect, Rect> {
+    const grown = new Map<Rect, Rect>();
     for (const r of rects) {
       // The kit's corner post at the left end, turned to show you its side (the right end's side faces away), then
       // the wall pieces, turned round to face the platform.
@@ -306,14 +332,20 @@ export class World3D {
         piece.scale.set(run / n / S, WALL.height, 1);
         pieces.push(piece);
       }
+      const box = new THREE.Box3();
       for (const piece of pieces) {
         // Without the floor tiles they come with: the platform is the floor.
         piece.traverse((m) => {
           if (m instanceof THREE.Mesh) m.geometry = withoutFloor(m.geometry);
         });
         this.scene.add(piece);
+        box.expandByObject(piece);
       }
+      const x = Math.min(r.x, box.min.x * S);
+      const y = Math.min(r.y, box.min.z * S);
+      grown.set(r, { x, y, w: Math.max(r.x + r.w, box.max.x * S) - x, h: Math.max(r.y + r.h, box.max.z * S) - y });
     }
+    return grown;
   }
 
   /** Every belt: the kit's conveyor pieces along its square-cornered runs, its curved piece at each corner, and a hut at each junction. */
@@ -343,8 +375,18 @@ export class World3D {
           for (let k = 0; k < n; k++) {
             const d = s0 + each * (k + 0.5);
             q.setFromAxisAngle(up, -r.turn * (Math.PI / 2));
-            m.compose(new THREE.Vector3(X(r.a.x + r.ux * d), 0, Z(r.a.y + r.uy * d)), q, new THREE.Vector3(each / S, BELT_SQUASH, 1));
+            m.compose(new THREE.Vector3(X(r.a.x + r.ux * d), BELT_LIFT, Z(r.a.y + r.uy * d)), q, new THREE.Vector3(each / S, BELT_SQUASH, 1));
             pieces.push(m.clone());
+          }
+          // Posts every SUPPORT.every tiles along it, between pieces and clear of its ends; one at least on a stretch
+          // with no floor under it.
+          const across = { x: -r.uy, y: r.ux };
+          for (let k = 1; k < n; k++) {
+            const d = s0 + each * k;
+            const p = { x: r.a.x + r.ux * d, y: r.a.y + r.uy * d };
+            if (k % SUPPORT.every === Math.floor(Math.min(n - 1, SUPPORT.every) / 2) || (n < SUPPORT.every && k === Math.floor(n / 2) && !this.onFloor(p))) {
+              for (const side of [-1, 1]) this.post({ x: p.x + across.x * side * SUPPORT.spread * S, y: p.y + across.y * side * SUPPORT.spread * S }, BELT_LIFT);
+            }
           }
           // Seams run on the straight pieces only.
           for (const piece of r.pieces) {
@@ -357,7 +399,7 @@ export class World3D {
       for (const c of corners) {
         if (atJunction(c.p)) continue;
         q.setFromAxisAngle(up, -cornerTurn(c.from, c.to) * (Math.PI / 2));
-        m.compose(new THREE.Vector3(X(c.p.x), 0, Z(c.p.y)), q, new THREE.Vector3(1, BELT_SQUASH, 1));
+        m.compose(new THREE.Vector3(X(c.p.x), BELT_LIFT, Z(c.p.y)), q, new THREE.Vector3(1, BELT_SQUASH, 1));
         bends.push(m.clone());
       }
     }
@@ -378,6 +420,11 @@ export class World3D {
     this.scene.add(belts);
 
     for (const j of JUNCTIONS) this.junction(j);
+    const posts = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), mat(KIT.purple), this.posts.length);
+    this.posts.forEach((t, i) => posts.setMatrixAt(i, t));
+    posts.castShadow = true;
+    posts.receiveShadow = true;
+    this.scene.add(posts);
   }
 
   /**
@@ -389,7 +436,7 @@ export class World3D {
     const s = j.main.project(j.at);
     const a = j.main.at(s - 1);
     const b = j.main.at(s + 1);
-    const hut = put(model('machine'), j.at, 0, Math.abs(b.x - a.x) > Math.abs(b.y - a.y) ? 0 : 1);
+    const hut = put(model('machine'), j.at, BELT_LIFT, Math.abs(b.x - a.x) > Math.abs(b.y - a.y) ? 0 : 1);
     hut.scale.setScalar(HUT);
     this.scene.add(hut);
     // A doorway on the branch's side; with a branch on each side (a four-way), on both.
@@ -400,6 +447,22 @@ export class World3D {
     hut.traverse((m) => {
       if (m instanceof THREE.Mesh) m.geometry = withDoorways(m.geometry, open);
     });
+    // Raised with the belts, on a leg at each corner.
+    const box = new THREE.Box3().setFromObject(hut);
+    for (const x of [box.min.x + SUPPORT.inset, box.max.x - SUPPORT.inset]) {
+      for (const z of [box.min.z + SUPPORT.inset, box.max.z - SUPPORT.inset]) this.post({ x: x * S, y: z * S }, BELT_LIFT);
+    }
+  }
+
+  /** Whether floor point p (px) is on a platform's floor. */
+  private onFloor(p: Point): boolean {
+    return this.floorRects.some((r) => p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h);
+  }
+
+  /** A post from the floor (or, with no floor there, the ground) up to height `top`. */
+  private post(p: Point, top: number): void {
+    const bottom = this.onFloor(p) ? 0 : -SLAB;
+    this.posts.push(new THREE.Matrix4().compose(new THREE.Vector3(X(p.x), (top + bottom) / 2, Z(p.y)), new THREE.Quaternion(), new THREE.Vector3(SUPPORT.width, top - bottom, SUPPORT.width)));
   }
 
   /** Footprints of everything on the floor: belts, junctions, crate spots, the crane track, the hopper, your desk, the rail. */
@@ -510,7 +573,7 @@ export class World3D {
     const len = HOPPER_DROP.y - HOPPER.y;
     const n = Math.round(len / S);
     for (let k = 0; k < n; k++) {
-      const piece = put(model('conveyor-sides'), { x: HOPPER_DROP.x, y: HOPPER.y + (len / n) * (k + 0.5) }, 0, 1);
+      const piece = put(model('conveyor-sides'), { x: HOPPER_DROP.x, y: HOPPER.y + (len / n) * (k + 0.5) }, BELT_LIFT, 1);
       piece.scale.set(len / n / S, BELT_SQUASH, 1);
       this.scene.add(piece);
     }
@@ -723,7 +786,9 @@ export class World3D {
     const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: texture, transparent: true, toneMapped: false }));
     if (on === 'wall') {
       // On the platform's back wall, from its left end.
-      mesh.position.set(X(area.x + WALL.inset) + w / 2, WALL.labelY, Z(area.y) + WALL.origin - WALL.face + 0.01);
+      // The warehouse's title clears its crane, parked at the left end of the wall.
+      const inset = area === STACKS.platform ? STACKS.home.x + STACKS.support.hw + 140 - area.x : WALL.inset;
+      mesh.position.set(X(area.x + inset) + w / 2, WALL.labelY, Z(area.y) + WALL.origin - WALL.face + 0.01);
     } else {
       mesh.rotation.x = -Math.PI / 2;
       // Placed by its first plate (the platform's title) alone, so the title stays put when plates join it in line.
@@ -1027,7 +1092,7 @@ const ROOF = {
  * Inside an assembler: the ceiling (the kit model's roof is 1.207 up inside), the press's width (the kit's round
  * piston, hung upside down at full height) and how far its rod slides down to stamp on the crate on the belt below.
  */
-const INSIDE = { ceiling: 1.207 * MACHINE, press: 0.5, reach: 1.207 * MACHINE - 1 - (0.4 * BELT_SQUASH + LEVEL) };
+const INSIDE = { ceiling: 1.207 * MACHINE, press: 0.5, reach: 1.207 * MACHINE - 1 - (BELT_TOP + LEVEL) };
 /** A working machine's loop (s), and how high it lifts the crate to turn it. */
 const WORK = { cycle: 2.6, lift: 0.12 };
 /**
@@ -1053,7 +1118,7 @@ export function chimneyTop(pos: Point): { at: Point; height: number } {
 /** Seam spacing along a belt, px. */
 const SEAM = 30;
 /** The belt surface of the kit's conveyor-sides is 0.3 up, before the belts are flattened. */
-const SEAM_Y = 0.3 * BELT_SQUASH + 0.005;
+const SEAM_Y = BELT_LIFT + 0.3 * BELT_SQUASH + 0.005;
 /**
  * The hopper stands this high (world units), at this scale, on legs bolted to its sides: flat against the band
  * round the kit model (RIM.half out from its centre, up to RIM.top). A leg frame's posts are RIM.post thick each side.
@@ -1153,6 +1218,16 @@ const TUBE_SPAN = [TUBE_LINE.mouths.factory.x + BEND.radius * TUBE * S, TUBE_LIN
 const TUBE_EASE = 90;
 /** How rarely a crate flips end over end in the tube, and how rarely one that doesn't does a barrel roll. */
 const TUBE_RIDE = { flip: 0.12, roll: 0.1 };
+/** How deep a platform's slab is, world units: the ground lies this far below the floor. */
+const SLAB = 0.4;
+/**
+ * Posts under the belts: this thick, a pair every `every` tiles along a belt, `spread` either side of its middle; a
+ * junction's housing stands on one this far in from each corner.
+ */
+const SUPPORT = { width: 0.12, every: 4, spread: 0.32, inset: 0.15 };
+/** Floor tiles are laid in steel plates PLATE tiles square, every other one a touch darker. */
+const PLATE = 2;
+const PLATE_SHADE = 0.95;
 /** Platforms with a wall along their far edge, which carries their title. */
 export const WALLED: Area[] = ['intake', 'working', 'storage'];
 /**

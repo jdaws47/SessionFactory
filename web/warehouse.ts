@@ -9,13 +9,15 @@ export const WORLD_W = W * 2;
 const PLATFORM = { x: WAREHOUSE_X + 60, y: 40, w: W - 100, h: 830 };
 /**
  * The crane runs on two tracks the full width of the platform, along its back and front edges, its arm spanning the
- * field between a support on each: it reaches every spot (and the tube's mouth) without swinging.
+ * field between a support on each: it reaches every spot (and the tube's mouth) without swinging. The tracks are inset
+ * from the platform's edges, so the supports stand on the floor with room to spare round them.
  */
-const TRACK = { left: PLATFORM.x + 24, right: PLATFORM.x + PLATFORM.w - 24, back: PLATFORM.y + 22, front: PLATFORM.y + PLATFORM.h - 22 };
+const MARGIN = { side: 44, edge: 50 };
+const TRACK = { left: PLATFORM.x + MARGIN.side, right: PLATFORM.x + PLATFORM.w - MARGIN.side, back: PLATFORM.y + MARGIN.edge, front: PLATFORM.y + PLATFORM.h - MARGIN.edge };
 /** Half a support's footprint, floor px (the kit crane's base at the scale world3d draws it). */
 const SUPPORT = { hw: 44, hd: 24 };
 /** Parks top-left in its own lane above the first row, the lift out along the arm clear of the crane's post. */
-const HOME = { x: TRACK.left + SUPPORT.hw, y: PLATFORM.y + 75 };
+const HOME = { x: TRACK.left + SUPPORT.hw, y: TRACK.back + 53 };
 const COLS = 10;
 const ROWS = 10;
 /** The field fills what the lift reaches: between the supports' ends of travel, and from below the parking lane to the front support. */

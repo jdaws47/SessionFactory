@@ -114,7 +114,7 @@ function floorLabels(world: World3D, view: SceneView): void {
     freight: [{ text: `${view.archivedCount} archived`, fill: 'rgba(26,24,38,0.85)', ink: C.text }],
   };
   for (const area of Object.keys(AREAS) as Area[]) world.floorLabel(area, AREAS[area], [{ text: TITLES[area], ...TITLE }, ...(extra[area] ?? [])], WALLED.includes(area) ? 'wall' : 'floor');
-  world.floorLabel('warehouse', STACKS.platform, [{ text: 'WAREHOUSE', ...TITLE }]);
+  world.floorLabel('warehouse', STACKS.platform, [{ text: 'WAREHOUSE', ...TITLE }], 'wall');
 }
 
 /** A crate's tag: its colour and label to its right, with its badges (pile count, wait, ready to ship). */
