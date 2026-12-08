@@ -35,6 +35,8 @@ export interface ViewCrate {
   faded: boolean;
   /** A new crate still falling into the hopper: the share of its fall left (1 just dropped, 0 landed and out). */
   falling: number;
+  /** Riding a belt: the way the belt runs under it (radians, floor px: atan2 of its direction). */
+  heading?: number;
 }
 
 export interface SceneView {
@@ -257,6 +259,7 @@ export class Scene {
         faded: !!q && s.phase === 'yard' && ![c.label, c.jiraKey].some((f) => f?.toLowerCase().includes(q)),
         falling: (s.falling ?? 0) / HOPPER_FALL,
         tube: trip && { u: trip.d / Tube.length, to: trip.to },
+        heading: holder ? undefined : this.headingOf(s),
       });
     }
     return {
@@ -298,6 +301,18 @@ export class Scene {
   stackOf(id: string): string[] {
     const w = this.stacks.where(id);
     return w ? [...this.stacks.stacks[w.index]].reverse() : [id];
+  }
+
+  /** The way the belt a crate is riding runs under it, if it is riding one. */
+  private headingOf(s: Sprite): number | undefined {
+    const target = s.path[0] ?? s.next?.path[0];
+    if (!target?.track || target.crane) return undefined;
+    // Across a short span: a path can have zero-length steps, which have no direction of their own.
+    const t = target.track;
+    const at = t.project(s);
+    const a = t.at(at - 1);
+    const b = t.at(at + 1);
+    return Math.atan2(b.y - a.y, b.x - a.x);
   }
 
   private place(c: CrateView, to: SlotRef, instant: boolean, pileRank: number, pileSize: number): void {

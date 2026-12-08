@@ -56,7 +56,8 @@ src/server/
 web/
   layout.ts           Fixed 1600x900 floor: areas and props
   scene.ts            Crate simulation (belts, piles, cranes, freight tube, warehouse, hopper drop); produces a SceneView, draws nothing
-  world3d.ts          The 3D floor: Kit models placed from layout/belts, built once; crates, cranes, belt seams and lights follow
+  world3d.ts          The 3D floor: Kit models placed from layout/belts and belts swept along their tracks, built once; crates
+                      (turning with the belt under them), cranes, scrolling belt decks, end rollers, junction turntables and lights follow
                       the SceneView every frame. Floor px (x, y) -> world (x / S, height, y / S)
   models.ts           Loads the Kit models listed in MODEL_NAMES (assets/factory-kit) and the Space Kit rocks in SPACE_NAMES
                       (assets/space-kit, OBJ, recoloured by material name). Both whole kits are CC0, Kenney

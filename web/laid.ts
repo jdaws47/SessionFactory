@@ -5,7 +5,7 @@ import type { Point } from './layout';
 export const HALF_BELT = 15;
 
 /** The stretch of a belt that is shown: not the ends lying on another belt at a junction (the block covers the join). */
-function shownRange(track: Track): [number, number] {
+export function shownRange(track: Track): [number, number] {
   if (track.closed) return [0, track.total];
   const clear = (s: number, main: Track) => {
     const p = track.at(s);

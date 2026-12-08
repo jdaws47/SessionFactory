@@ -4,7 +4,10 @@ import type { Area, Point } from './layout';
 export const BELT_SPEED = 150;
 export const LANE_TOP = 405;
 export const LANE_BOTTOM = 475;
-const R = 22;
+/** Corner radius of every belt but the main loop, and of the loop's (px). */
+export const CORNER_R = 22;
+export const LOOP_R = 25;
+const R = CORNER_R;
 
 export interface Pose extends Point {
   angle: number;
@@ -176,7 +179,7 @@ export const LOOP = new Track(
       { x: LOOP_RIGHT, y: LANE_BOTTOM },
       { x: LOOP_LEFT, y: LANE_BOTTOM },
     ],
-    25,
+    LOOP_R,
     true,
   ),
   true,

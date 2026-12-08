@@ -1,13 +1,13 @@
 /**
  * The factory in 3D: Kenney Factory Kit models under an orthographic three-quarter camera. The simulation stays 2D
  * (scene.ts); a floor point (x, y) in px is world (x / S, height, y / S). Everything static is built once; crates,
- * cranes, belt seams and machine lights follow the scene's view every frame.
+ * cranes, belt decks and machine lights follow the scene's view every frame.
  */
 import * as THREE from 'three';
-import { ALL_TRACKS, FREIGHT, HOPPER_DROP, JUNCTIONS, NET, YARD } from './belts';
+import { ALL_TRACKS, CORNER_R, FREIGHT, HOPPER_DROP, JUNCTIONS, LOOP, LOOP_R, NET, type Pose, Track, YARD } from './belts';
 import { type Area, AREAS, H, HOPPER, OPERATOR, type Point, type Rect, W } from './layout';
 import { C, fillSquircle, RADIUS } from './paint';
-import { laid } from './laid';
+import { laid, shownRange } from './laid';
 import { meshOf, model, type SpaceName, spaceModel } from './models';
 import { HOPPER_FALL, type SceneView, type ViewCrate } from './scene';
 import { SPOTS, STACKS, WAREHOUSE_X, WORLD_W } from './warehouse';
@@ -52,8 +52,6 @@ export interface FloorPlate {
 }
 
 export const KIT = {
-  /** A shade darker than the kit's belt surface (#9898bd). */
-  seam: '#7a7aa3',
   /** The planet: rust-brown dust round the factory. */
   ground: '#2a1a17',
   /** The sides of a platform's slab, a shade darker than its floor tiles. */
@@ -131,18 +129,260 @@ function withDoorways(geometry: THREE.BufferGeometry, sides: number[]): THREE.Bu
   return subset(src, keep);
 }
 
+const drawnPaths = new Map<Track, Track>();
 /**
- * Quarter turns for the kit's corner piece, which opens west and south as modelled. Directions are quarter turns
- * clockwise from east (0 east, 1 south, 2 west, 3 north); a belt arriving heading `from` comes in on the side
- * opposite it and leaves on the `to` side.
+ * The path a belt is drawn along: its track with true circular corners of the same radius. The track's own corners
+ * are squircles, tight in the middle, where a belt as wide as ours would pinch to a point on the inside. A branch's
+ * turn at its junction is square: it is inside the housing, and the belt shown leaves the housing's wall straight.
  */
-function cornerTurn(from: number, to: number): number {
-  const want = [(from + 2) % 4, to].sort().join();
-  for (let k = 0; k < 4; k++) if ([(2 + k) % 4, (1 + k) % 4].sort().join() === want) return k;
-  return 0;
+function drawnPath(track: Track): Track {
+  let out = drawnPaths.get(track);
+  if (out) return out;
+  const orth = track.closed ? track.bends : [track.pts[0], ...track.bends, track.pts[track.pts.length - 1]];
+  const r = track === LOOP ? LOOP_R : CORNER_R;
+  const n = orth.length;
+  const pts: Point[] = [];
+  const unit = (a: Point, b: Point) => {
+    const d = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+    return { x: (b.x - a.x) / d, y: (b.y - a.y) / d };
+  };
+  for (let i = 0; i < n; i++) {
+    const v = orth[i];
+    if (!track.closed && (i === 0 || i === n - 1)) {
+      pts.push(v);
+      continue;
+    }
+    if (JUNCTIONS.some((j) => Math.hypot(j.at.x - v.x, j.at.y - v.y) < 2)) {
+      pts.push(v);
+      continue;
+    }
+    const d1 = unit(orth[(i - 1 + n) % n], v);
+    const d2 = unit(v, orth[(i + 1) % n]);
+    const c = { x: v.x - d1.x * r + d2.x * r, y: v.y - d1.y * r + d2.y * r };
+    for (let k = 0; k <= ARC_STEPS; k++) {
+      const th = (k / ARC_STEPS) * (Math.PI / 2);
+      pts.push({ x: c.x - d2.x * r * Math.cos(th) + d1.x * r * Math.sin(th), y: c.y - d2.y * r * Math.cos(th) + d1.y * r * Math.sin(th) });
+    }
+  }
+  out = new Track(pts, track.closed, track.bends);
+  drawnPaths.set(track, out);
+  return out;
+}
+/** Segments in a drawn belt's quarter-circle corner. */
+const ARC_STEPS = 16;
+
+/** A cross-section: closed outline of [across, up] points, world units. */
+type Profile = [number, number][];
+
+/** Points along a track from s0 to s1 (floor px), with their distance along it; closed when it is the whole of a closed track. */
+function pathOf(track: Track, s0: number, s1: number): { pts: { x: number; y: number; s: number }[]; closed: boolean } {
+  const closed = track.closed && s0 <= 0 && s1 >= track.total;
+  const start = track.at(s0);
+  const pts = [{ x: start.x, y: start.y, s: s0 }];
+  for (let i = 0; i < track.pts.length; i++) {
+    const s = track.len[i];
+    if (s > s0 + 0.01 && s < s1 - 0.01) pts.push({ x: track.pts[i].x, y: track.pts[i].y, s });
+  }
+  const end = track.at(s1);
+  if (!closed) pts.push({ x: end.x, y: end.y, s: s1 });
+  return { pts, closed };
 }
 
-/** Places a model with its base centred on floor point p, turned by quarter turns clockwise (seen from above). */
+/** Across-directions (unit, floor px) at each point of a path, mitred where it turns. */
+function acrossOf(pts: Point[], closed: boolean): Point[] {
+  const n = pts.length;
+  const dir = (i: number, j: number) => {
+    const d = Math.hypot(pts[j].x - pts[i].x, pts[j].y - pts[i].y) || 1;
+    return { x: (pts[j].x - pts[i].x) / d, y: (pts[j].y - pts[i].y) / d };
+  };
+  return pts.map((_, i) => {
+    const prev = i > 0 ? dir(i - 1, i) : closed ? dir(n - 1, 0) : dir(0, 1);
+    const next = i < n - 1 ? dir(i, i + 1) : closed ? dir(n - 1, 0) : dir(n - 2, n - 1);
+    const t = { x: prev.x + next.x, y: prev.y + next.y };
+    const tl = Math.hypot(t.x, t.y) || 1;
+    const a = { x: -t.y / tl, y: t.x / tl };
+    const miter = Math.min(2, 1 / Math.max(0.5, a.x * -prev.y + a.y * prev.x));
+    return { x: a.x * miter, y: a.y * miter };
+  });
+}
+
+/** Cross-sections swept along a track from s0 to s1, capped at open ends: flat-shaded, either side lit. */
+function sweep(track: Track, s0: number, s1: number, profiles: Profile[]): THREE.BufferGeometry {
+  const { pts, closed } = pathOf(track, s0, s1);
+  const across = acrossOf(pts, closed);
+  const at = (i: number, [l, y]: [number, number]) => [X(pts[i].x) + across[i].x * l, y, Z(pts[i].y) + across[i].y * l];
+  const out: number[] = [];
+  const segs = closed ? pts.length : pts.length - 1;
+  for (const profile of profiles) {
+    for (let e = 0; e < profile.length; e++) {
+      const a = profile[e];
+      const b = profile[(e + 1) % profile.length];
+      for (let i = 0; i < segs; i++) {
+        const j = (i + 1) % pts.length;
+        out.push(...at(i, a), ...at(j, a), ...at(j, b), ...at(i, a), ...at(j, b), ...at(i, b));
+      }
+    }
+    if (closed) continue;
+    for (const i of [0, pts.length - 1]) for (let k = 1; k < profile.length - 1; k++) out.push(...at(i, profile[0]), ...at(i, profile[k]), ...at(i, profile[k + 1]));
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(out, 3));
+  g.computeVertexNormals();
+  return g;
+}
+
+/** A belt's deck from s0 to s1: a strip between the rails, its texture running along it from `vFrom` px. */
+function deckGeometry(track: Track, s0: number, s1: number, vFrom: number): THREE.BufferGeometry {
+  const { pts, closed } = pathOf(track, s0, s1);
+  const across = acrossOf(pts, closed);
+  const pos: number[] = [];
+  const uv: number[] = [];
+  const n = closed ? pts.length + 1 : pts.length;
+  for (let k = 0; k < n; k++) {
+    const i = k % pts.length;
+    const s = k === pts.length ? s1 : pts[i].s;
+    for (const side of [-1, 1]) {
+      pos.push(X(pts[i].x) + across[i].x * side * DECK.half, BELT_TOP, Z(pts[i].y) + across[i].y * side * DECK.half);
+      uv.push((side + 1) / 2, (s + vFrom) / DECK.length);
+    }
+  }
+  const index: number[] = [];
+  for (let k = 0; k < n - 1; k++) index.push(k * 2, k * 2 + 2, k * 2 + 1, k * 2 + 1, k * 2 + 2, k * 2 + 3);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setIndex(index);
+  g.computeVertexNormals();
+  return g;
+}
+
+/**
+ * The deck running round the roller at a belt's end, from the deck down to the belt's underside: a half-cylinder
+ * past the end at drawn distance `s`, going on (`way` 1) or back (-1), textured on from the deck so its seams roll
+ * over the edge with it.
+ */
+function endWrap(p: Pose, s: number, way: number, vFrom: number): THREE.BufferGeometry {
+  const d = { x: Math.cos(p.angle) * way, z: Math.sin(p.angle) * way };
+  const across = { x: -Math.sin(p.angle), z: Math.cos(p.angle) };
+  const steps = 10;
+  const pos: number[] = [];
+  const uv: number[] = [];
+  for (let k = 0; k <= steps; k++) {
+    const th = (k / steps) * Math.PI;
+    const out = Math.sin(th) * ROLLER_R;
+    const y = BELT_TOP - ROLLER_R + Math.cos(th) * ROLLER_R;
+    const v = (s + way * th * ROLLER_R * S + vFrom) / DECK.length;
+    for (const side of [-1, 1]) {
+      pos.push(X(p.x) + d.x * out + across.x * side * DECK.half, y, Z(p.y) + d.z * out + across.z * side * DECK.half);
+      uv.push((side + 1) / 2, v);
+    }
+  }
+  const index: number[] = [];
+  for (let k = 0; k < steps; k++) index.push(k * 2, k * 2 + 2, k * 2 + 1, k * 2 + 1, k * 2 + 2, k * 2 + 3);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setIndex(index);
+  g.computeVertexNormals();
+  return g;
+}
+
+/** A turntable's round deck: the belt's deck, ribbed across, between two guide stripes; it shows which way it faces. */
+function turntableTexture(): THREE.CanvasTexture {
+  const size = 128;
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const g = c.getContext('2d')!;
+  g.fillStyle = DECK_LOOK.base;
+  g.fillRect(0, 0, size, size);
+  g.fillStyle = DECK_LOOK.rib;
+  // A cylinder's cap maps u across the plate (local z) and v along it (local x): ribs run along u, stripes along v.
+  for (let y = 4; y < size; y += 16) g.fillRect(0, y, size, DECK_LOOK.ribWidth);
+  g.fillStyle = BELT.color;
+  for (const x of [10, size - 16]) g.fillRect(x, 0, 6, size);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+/**
+ * The rubber deck: the kit's belt colour with a faint rib across it every tile and a sprinkling of dust, so a
+ * running belt shows it is moving. One DECK.length of belt, repeating.
+ */
+function deckTexture(): THREE.Texture {
+  const c = document.createElement('canvas');
+  c.width = 32;
+  c.height = 128;
+  const g = c.getContext('2d')!;
+  g.fillStyle = DECK_LOOK.base;
+  g.fillRect(0, 0, c.width, c.height);
+  const ribs = DECK.length / S;
+  g.fillStyle = DECK_LOOK.rib;
+  for (let k = 0; k < ribs; k++) g.fillRect(0, (k * c.height) / ribs, c.width, DECK_LOOK.ribWidth);
+  let seed = 3;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
+  for (let k = 0; k < DECK_LOOK.specks; k++) {
+    g.fillStyle = rnd() < 0.5 ? DECK_LOOK.dust : DECK_LOOK.grit;
+    g.fillRect(Math.floor(rnd() * c.width), Math.floor(rnd() * c.height), 1, 1);
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = 4;
+  return t;
+}
+
+/**
+ * A crate's facing: its yaw; riding a belt, the belt's heading last seen and how the crate sits on it in quarter
+ * turns; and how far off square it sits (`skew`: easing from one corner's wobble to the next over a turn).
+ */
+interface CrateYaw {
+  yaw: number;
+  heading?: number;
+  quarter?: number;
+  skew: { from: number; to: number; turned: number; corners: number };
+}
+
+/** How far off square a crate sits partway round a turn (radians). */
+function skewOf(k: CrateYaw['skew']): number {
+  return k.from + (k.to - k.from) * Math.min(1, k.turned / (Math.PI / 2));
+}
+
+/** Where a crate settles off square after its nth corner: up to WOBBLE either way, the same every load. */
+function wobble(id: string, n: number): number {
+  let h = n * 2654435761;
+  for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619);
+  return (((h >>> 0) % 10000) / 10000 - 0.5) * 2 * WOBBLE;
+}
+
+/** A crate settles up to this far off square on a belt after a corner (radians: 2°). */
+const WOBBLE = (2 * Math.PI) / 180;
+/** Radius the deck turns round at a belt's end (world units): half the belt's depth, so it wraps from the deck to its underside. */
+const ROLLER_R = (BELT_TOP - BELT_LIFT) / 2;
+
+/**
+ * The way a crate on a belt faces: the belt's heading, except on a junction's turntable, where it keeps straight on
+ * and swings round fast in the middle (the belt's turn there squeezed into the middle TURNTABLE.snap of it).
+ */
+function facing(c: SceneView['crates'][number]): number | undefined {
+  if (c.heading === undefined || !JUNCTIONS.some((j) => Math.hypot(c.x - j.at.x, c.y - j.at.y) < TURNTABLE.radius * S)) return c.heading;
+  const quarter = Math.PI / 2;
+  const base = Math.floor(c.heading / quarter) * quarter;
+  const f = (c.heading - base) / quarter;
+  const g = Math.min(1, Math.max(0, (f - 0.5) / TURNTABLE.snap + 0.5));
+  return base + quarter * g * g * (3 - 2 * g);
+}
+
+/**
+ * Junction turntables: radius (world units, inside the housing's walls), the drum's colour, and how much of a crate's
+ * crossing its turn is squeezed into (see facing).
+ */
+const TURNTABLE = { radius: 0.45, drum: '#4a4a6e', snap: 0.3 };
+/** A belt turns at most this much (radians) at a vertex of its path: a bigger jump is a crate changing belts. */
+const MAX_BELT_TURN = 0.5;
+/** The deck's look: base colour, the rib across it each tile (canvas px thick), and specks of dust and grit. */
+const DECK_LOOK = { base: '#9a9ac0', rib: '#8686b0', ribWidth: 2, specks: 90, dust: 'rgba(225,225,245,0.35)', grit: 'rgba(60,60,90,0.3)' };
+
 /** A key picked at random by weight, u in [0, 1). */
 function pick<K extends string>(weights: Record<K, number>, u: number): K {
   const entries = Object.entries(weights) as [K, number][];
@@ -151,6 +391,7 @@ function pick<K extends string>(weights: Record<K, number>, u: number): K {
   return entries[entries.length - 1][0];
 }
 
+/** Places a model with its base centred on floor point p, turned by quarter turns clockwise (seen from above). */
 function put(o: THREE.Object3D, p: Point, y = 0, turn = 0): THREE.Object3D {
   o.position.set(X(p.x), y, Z(p.y));
   o.rotation.y = -turn * (Math.PI / 2);
@@ -188,12 +429,21 @@ export class World3D {
   readonly camera: THREE.OrthographicCamera;
   private readonly scene = new THREE.Scene();
   private readonly crates = new Map<string, THREE.Object3D>();
+  /**
+   * Which way each crate faces (radians about the vertical); and riding a belt, the belt's heading last seen and how
+   * the crate sits on it, in quarter turns.
+   */
+  private readonly yaws = new Map<string, CrateYaw>();
   private readonly crateMeshes = new Map<THREE.Object3D, string>();
   private machines: Machine[] = [];
   private cranes: Record<'storage' | 'freight' | 'gantry', CraneRig>;
-  /** Belt seams: thin grooves that move with each belt section, so you can see belts running. */
-  private seams!: THREE.InstancedMesh;
-  private readonly seamRuns: { a: Point; ux: number; uy: number; start: number; end: number; from: number; travelled: (view: SceneView) => number }[] = [];
+  /** Every belt's deck, a piece per section: its own copy of the deck texture, scrolled as far as the section has run. */
+  private readonly decks: { map: THREE.Texture; travelled: (view: SceneView) => number }[] = [];
+  private readonly deckTexture = deckTexture();
+  private readonly turntableTexture = turntableTexture();
+  /** Each junction's turntable deck, and where it stands. */
+  private readonly turntables: { plate: THREE.Object3D; at: Point }[] = [];
+  private readonly beltMat = mat(BELT.color, { flatShading: true });
   private readonly raycaster = new THREE.Raycaster();
   private readonly decals = new Map<string, { key: string; mesh: THREE.Mesh }>();
   private lastView?: SceneView;
@@ -358,83 +608,110 @@ export class World3D {
     return grown;
   }
 
-  /** Every belt: the kit's conveyor pieces along its square-cornered runs, its curved piece at each corner, and a hut at each junction. */
+  /**
+   * Every belt, built along its own rounded path so its corners match its straights: a frame, a rail along each side
+   * and a rubber deck that scrolls with its section (see updateBelts), on posts; and a hut at each junction.
+   */
   private belts(): void {
-    const conveyor = meshOf('conveyor-sides');
-    const pieces: THREE.Matrix4[] = [];
-    const bends: THREE.Matrix4[] = [];
-    const m = new THREE.Matrix4();
-    const q = new THREE.Quaternion();
-    const up = new THREE.Vector3(0, 1, 0);
-    const atJunction = (p: Point) => JUNCTIONS.some((j) => Math.hypot(j.at.x - p.x, j.at.y - p.y) < 2);
     for (const track of ALL_TRACKS) {
-      const { runs, corners } = laid(track);
-      const isCorner = (p: Point) => corners.some((c) => Math.hypot(c.p.x - p.x, c.p.y - p.y) < 1);
-      for (const r of runs) {
+      const [s0, s1] = shownRange(track);
+      this.belt(track, s0, s1, (s) => track.sectionOf(s), (v, section) => v.travelled(track, section), 0);
+      // Posts every SUPPORT.every tiles along each straight run, clear of corners and junctions; one at least on a
+      // stretch with no floor under it.
+      for (const r of laid(track).runs) {
         const b = { x: r.a.x + r.ux * r.len, y: r.a.y + r.uy * r.len };
-        // The straight stretches: not the corner tiles at its ends, nor the junction tiles along it (their own piece).
+        const isCorner = (p: Point) => laid(track).corners.some((c) => Math.hypot(c.p.x - p.x, c.p.y - p.y) < 1);
         let stretches: [number, number][] = [[isCorner(r.a) ? S / 2 : 0, r.len - (isCorner(b) ? S / 2 : 0)]];
         for (const j of JUNCTIONS) {
           const d = (j.at.x - r.a.x) * r.ux + (j.at.y - r.a.y) * r.uy;
           if (Math.abs((j.at.x - r.a.x) * r.uy - (j.at.y - r.a.y) * r.ux) > 2 || d < -S / 2 || d > r.len + S / 2) continue;
           stretches = stretches.flatMap(([u, v]): [number, number][] => [[u, Math.min(v, d - S / 2)], [Math.max(u, d + S / 2), v]]).filter(([u, v]) => v - u > 0.5);
         }
-        for (const [s0, s1] of stretches) {
-          const n = Math.max(1, Math.round((s1 - s0) / S));
-          const each = (s1 - s0) / n;
-          for (let k = 0; k < n; k++) {
-            const d = s0 + each * (k + 0.5);
-            q.setFromAxisAngle(up, -r.turn * (Math.PI / 2));
-            m.compose(new THREE.Vector3(X(r.a.x + r.ux * d), BELT_LIFT, Z(r.a.y + r.uy * d)), q, new THREE.Vector3(each / S, BELT_SQUASH, 1));
-            pieces.push(m.clone());
-          }
-          // Posts every SUPPORT.every tiles along it, between pieces and clear of its ends; one at least on a stretch
-          // with no floor under it.
-          const across = { x: -r.uy, y: r.ux };
+        const across = { x: -r.uy, y: r.ux };
+        for (const [a, z] of stretches) {
+          const n = Math.max(1, Math.round((z - a) / S));
+          const each = (z - a) / n;
           for (let k = 1; k < n; k++) {
-            const d = s0 + each * k;
-            const p = { x: r.a.x + r.ux * d, y: r.a.y + r.uy * d };
+            const p = { x: r.a.x + r.ux * (a + each * k), y: r.a.y + r.uy * (a + each * k) };
             if (k % SUPPORT.every === Math.floor(Math.min(n - 1, SUPPORT.every) / 2) || (n < SUPPORT.every && k === Math.floor(n / 2) && !this.onFloor(p))) {
               for (const side of [-1, 1]) this.post({ x: p.x + across.x * side * SUPPORT.spread * S, y: p.y + across.y * side * SUPPORT.spread * S }, BELT_LIFT);
             }
           }
-          // Seams run on the straight pieces only.
-          for (const piece of r.pieces) {
-            const start = Math.max(piece.start, s0);
-            const end = Math.min(piece.end, s1);
-            if (end > start) this.seamRuns.push({ a: r.a, ux: r.ux, uy: r.uy, start, end, from: r.from, travelled: (v) => v.travelled(track, piece.section) });
-          }
         }
       }
-      for (const c of corners) {
-        if (atJunction(c.p)) continue;
-        q.setFromAxisAngle(up, -cornerTurn(c.from, c.to) * (Math.PI / 2));
-        m.compose(new THREE.Vector3(X(c.p.x), BELT_LIFT, Z(c.p.y)), q, new THREE.Vector3(1, BELT_SQUASH, 1));
-        bends.push(m.clone());
-      }
     }
-    const corner = meshOf('conveyor-corner');
-    const curves = new THREE.InstancedMesh(corner.geometry, corner.material, bends.length);
-    bends.forEach((b, i) => curves.setMatrixAt(i, b));
-    curves.castShadow = true;
-    curves.receiveShadow = true;
-    this.scene.add(curves);
-    const seams = this.seamRuns.reduce((n, r) => n + Math.ceil((r.end - r.start) / SEAM) + 1, 0) + 200;
-    this.seams = new THREE.InstancedMesh(new THREE.BoxGeometry(0.05, 0.01, 0.62), mat(KIT.seam), seams);
-    this.seams.count = 0;
-    this.scene.add(this.seams);
-    const belts = new THREE.InstancedMesh(conveyor.geometry, conveyor.material, pieces.length);
-    pieces.forEach((p, i) => belts.setMatrixAt(i, p));
-    belts.castShadow = true;
-    belts.receiveShadow = true;
-    this.scene.add(belts);
-
     for (const j of JUNCTIONS) this.junction(j);
     const posts = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), mat(KIT.purple), this.posts.length);
     this.posts.forEach((t, i) => posts.setMatrixAt(i, t));
     posts.castShadow = true;
     posts.receiveShadow = true;
     this.scene.add(posts);
+  }
+
+  /**
+   * One belt from s0 to s1 along a track: its frame and rails swept along the track's path, and its deck in one piece
+   * per section, each scrolling as far as its section has run (`travelled`). `vFrom` lines the deck's pattern up
+   * with the belt it feeds.
+   */
+  private belt(track: Track, s0: number, s1: number, sectionOf: (s: number) => number, travelled: (v: SceneView, section: number) => number, vFrom: number): void {
+    // Drawn along round corners (crates take squircle ones, a few px inside: see drawnPath), distances mapped across.
+    const drawn = drawnPath(track);
+    // (The end of a closed track is its start again: there, the drawn path's end, not its start.)
+    const on = (s: number) => (track.closed && s >= track.total ? drawn.total : drawn.project(track.at(s)));
+    // A belt ends at the wall of each junction housing it runs through (its sections meet in there).
+    const gaps = JUNCTIONS.filter((j) => j.main === track).map((j) => track.project(j.at));
+    const half = DOOR.wall * HUT * S;
+    let pieces: [number, number][] = [[s0, s1]];
+    for (const g of gaps) pieces = pieces.flatMap(([a, b]): [number, number][] => [[a, Math.min(b, g - half)], [Math.max(a, g + half), b]]).filter(([a, b]) => b - a > 1);
+    const roll = ROLLER_R * S;
+    for (const [a, b] of pieces) {
+      // At each end (not where a closed belt meets itself) the deck runs round over the end, under the rails.
+      const ends = [!(track.closed && a <= 0), !(track.closed && b >= track.total)];
+      const da = on(a) + (ends[0] ? roll : 0);
+      const db = on(b) - (ends[1] ? roll : 0);
+      const rails = new THREE.Mesh(sweep(drawn, on(a), on(b), [BELT.rail(-1), BELT.rail(1)]), this.beltMat);
+      const body = new THREE.Mesh(sweep(drawn, da, db, [BELT.frame]), this.beltMat);
+      for (const m of [rails, body]) {
+        m.castShadow = true;
+        m.receiveShadow = true;
+        this.scene.add(m);
+      }
+      const section = sectionOf((a + b) / 2);
+      const map = this.deckTexture.clone();
+      map.needsUpdate = true;
+      const deckMat = mat('#ffffff', { map, side: THREE.DoubleSide });
+      const deck = new THREE.Mesh(deckGeometry(drawn, da, db, vFrom), deckMat);
+      deck.receiveShadow = true;
+      this.scene.add(deck);
+      for (const [end, s, way] of [[ends[0], da, -1], [ends[1], db, 1]] as const) {
+        if (!end) continue;
+        const wrap = new THREE.Mesh(endWrap(drawn.at(s), s, way, vFrom), deckMat);
+        wrap.castShadow = wrap.receiveShadow = true;
+        this.scene.add(wrap);
+      }
+      this.decks.push({ map, travelled: (v) => travelled(v, section) });
+    }
+  }
+
+  /**
+   * A turntable turns with the crate crossing it, its deck lined up with the way the crate is going, and stays as the
+   * last crate left it.
+   */
+  private updateTurntables(view: SceneView): void {
+    for (const t of this.turntables) {
+      const c = view.crates.find((k) => k.heading !== undefined && Math.hypot(k.x - t.at.x, k.y - t.at.y) < TURNTABLE.radius * S);
+      if (!c) continue;
+      const want = -facing(c)!;
+      // Its deck runs either way: turn the shorter way to whichever end lines up.
+      let d = Math.atan2(Math.sin(want - t.plate.rotation.y), Math.cos(want - t.plate.rotation.y));
+      if (Math.abs(d) > Math.PI / 2) d -= Math.sign(d) * Math.PI;
+      t.plate.rotation.y += d;
+    }
+  }
+
+  /** Scrolls every belt's deck on by as far as its section has run. */
+  private updateBelts(view: SceneView): void {
+    for (const d of this.decks) d.map.offset.y = -d.travelled(view) / DECK.length;
   }
 
   /**
@@ -457,6 +734,22 @@ export class World3D {
     hut.traverse((m) => {
       if (m instanceof THREE.Mesh) m.geometry = withDoorways(m.geometry, open);
     });
+    // Inside, where the belts end at the walls, a turntable: a drum, and on it a round deck that turns with each crate
+    // as it changes direction (see updateTurntables). Round, so it never reaches the walls whichever way it faces.
+    const at = new THREE.Vector3(X(j.at.x), 0, Z(j.at.y));
+    const drum = new THREE.Mesh(new THREE.CylinderGeometry(TURNTABLE.radius, TURNTABLE.radius, BELT_TOP - BELT_LIFT, 40), mat(TURNTABLE.drum));
+    drum.position.copy(at).setY((BELT_TOP + BELT_LIFT) / 2 - 0.01);
+    drum.receiveShadow = true;
+    const plate = new THREE.Mesh(new THREE.CylinderGeometry(TURNTABLE.radius - 0.02, TURNTABLE.radius - 0.02, 0.02, 40), [
+      mat(TURNTABLE.drum),
+      mat('#ffffff', { map: this.turntableTexture }),
+      mat(TURNTABLE.drum),
+    ]);
+    plate.position.copy(at).setY(BELT_TOP);
+    plate.receiveShadow = true;
+    plate.rotation.y = -Math.atan2(b.y - a.y, b.x - a.x);
+    this.scene.add(drum, plate);
+    this.turntables.push({ plate, at: j.at });
     // Raised with the belts, on a leg at each corner.
     const box = new THREE.Box3().setFromObject(hut);
     for (const x of [box.min.x + SUPPORT.inset, box.max.x - SUPPORT.inset]) {
@@ -609,15 +902,10 @@ export class World3D {
       leg.scale.y = (HOPPER_RAISE + RIM.top * HOPPER_SCALE) / 2;
       this.scene.add(leg);
     }
+    // The belt under the funnel, running on into the intake's: its deck moves with the intake belt's first section.
     const len = HOPPER_DROP.y - HOPPER.y;
-    const n = Math.round(len / S);
-    for (let k = 0; k < n; k++) {
-      const piece = put(model('conveyor-sides'), { x: HOPPER_DROP.x, y: HOPPER.y + (len / n) * (k + 0.5) }, BELT_LIFT, 1);
-      piece.scale.set(len / n / S, BELT_SQUASH, 1);
-      this.scene.add(piece);
-    }
     const intake = NET.intake.track;
-    this.seamRuns.push({ a: { x: HOPPER_DROP.x, y: HOPPER.y }, ux: 0, uy: 1, start: 0, end: len, from: -len, travelled: (v) => v.travelled(intake, intake.sectionOf(0)) });
+    this.belt(new Track([{ x: HOPPER_DROP.x, y: HOPPER.y }, HOPPER_DROP]), 0, len, () => intake.sectionOf(0), (v, section) => v.travelled(intake, section), -len);
   }
 
   /** You, the operator: a little figure in a hard hat at a desk with a monitor, beside the front of the dock. */
@@ -906,6 +1194,37 @@ export class World3D {
     return best?.id ?? null;
   }
 
+  /**
+   * Crates turn with the belt under them, as if stuck to it, near enough square to it: round a corner by about the
+   * quarter turn the belt makes, settling a degree or two off square (each corner its own, easing in over the turn).
+   * Getting onto a belt (off a crane, or shoved onto another belt at a junction) a crate keeps the square facing
+   * nearest the way it was facing. Called every frame the scene moves (render does).
+   */
+  turnCrates(view: SceneView): void {
+    const quarter = Math.PI / 2;
+    for (const k of view.crates) {
+      const c = { ...k, heading: facing(k) };
+      const st = this.yaws.get(c.id) ?? { yaw: 0, skew: { from: 0, to: 0, turned: 0, corners: 0 } };
+      if (c.heading === undefined) {
+        st.heading = st.quarter = undefined;
+      } else {
+        // Floor angles run clockwise seen from above (y is south); yaw runs anticlockwise.
+        const d = st.heading === undefined ? Infinity : Math.atan2(Math.sin(c.heading - st.heading), Math.cos(c.heading - st.heading));
+        const k = st.skew;
+        if (st.quarter === undefined || Math.abs(d) > MAX_BELT_TURN) {
+          st.quarter = Math.round((st.yaw - skewOf(k) + c.heading) / quarter);
+        } else if (d) {
+          if (!k.turned) Object.assign(k, { from: skewOf(k), to: wobble(c.id, ++k.corners) });
+          k.turned += Math.abs(d);
+          if (k.turned >= quarter * 0.98) Object.assign(k, { from: k.to, turned: 0 });
+        }
+        st.yaw = st.quarter * quarter - c.heading + skewOf(k);
+        st.heading = c.heading;
+      }
+      this.yaws.set(c.id, st);
+    }
+  }
+
   /** Where a crate's base sits in world units, from the scene's view of it. */
   static crateBase(c: ViewCrate): number {
     // Hanging over one of the tube's mouths it never comes down: it is dropped in, or caught, in mid-air.
@@ -919,10 +1238,12 @@ export class World3D {
   render(view: SceneView, t: number, opts: { hover: string | null; selected: string | null }): void {
     this.lastView = view;
     this.aim(view.camX);
+    this.turnCrates(view);
     this.updateCrates(view, opts);
     this.updateMachines(view, t, opts);
     this.updateCranes(view);
-    this.updateSeams(view);
+    this.updateBelts(view);
+    this.updateTurntables(view);
     this.renderer.render(this.scene, this.camera);
   }
 
@@ -958,6 +1279,7 @@ export class World3D {
       if (seen.has(id)) continue;
       this.scene.remove(o);
       this.crates.delete(id);
+      this.yaws.delete(id);
       this.crateMeshes.delete(o);
     }
   }
@@ -998,6 +1320,7 @@ export class World3D {
     const base = World3D.crateBase(c);
     if (!c.tube) {
       o.position.set(X(c.x), base, Z(c.y));
+      spin(0, this.yaws.get(c.id)?.yaw ?? 0, 0);
       return;
     }
     // In the tube: down the sending elbow, along the straight run (wiggling, and now and then turning right over), and
@@ -1016,24 +1339,6 @@ export class World3D {
     const ride = tubeRideOf(c.id);
     const wave = (w: { size: number; every: number; at: number }) => k * w.size * Math.sin(x / w.every + w.at);
     spin(ride.roll * along * 2 * Math.PI + wave(ride.sway), k * ride.yaw * along, -dir * ride.flip * along * 2 * Math.PI + wave(ride.rock));
-  }
-
-  private updateSeams(view: SceneView): void {
-    const m = new THREE.Matrix4();
-    const along = new THREE.Quaternion();
-    const across = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2);
-    const one = new THREE.Vector3(1, 1, 1);
-    let n = 0;
-    for (const r of this.seamRuns) {
-      const shift = (((r.travelled(view) - r.from) % SEAM) + SEAM) % SEAM;
-      for (let d = Math.floor(r.start / SEAM) * SEAM + shift; d < r.end - 2 && n < this.seams.instanceMatrix.count; d += SEAM) {
-        if (d < r.start + 2) continue;
-        m.compose(new THREE.Vector3(X(r.a.x + r.ux * d), SEAM_Y, Z(r.a.y + r.uy * d)), Math.abs(r.ux) > 0.5 ? along : across, one);
-        this.seams.setMatrixAt(n++, m);
-      }
-    }
-    this.seams.count = n;
-    this.seams.instanceMatrix.needsUpdate = true;
   }
 
   private updateMachines(view: SceneView, t: number, opts: { hover: string | null; selected: string | null }): void {
@@ -1079,7 +1384,7 @@ export class World3D {
     if (working) {
       const v = band(0.5, 0.85);
       crate.position.y += Math.sin(Math.PI * v) * WORK.lift;
-      crate.rotation.y = (Math.floor(secs / WORK.cycle) + ease(v)) * (Math.PI / 2);
+      crate.rotation.y = (this.yaws.get(state.crate!.id)?.yaw ?? 0) + (Math.floor(secs / WORK.cycle) + ease(v)) * (Math.PI / 2);
     } else if (stuck) {
       crate.position.x += Math.sin(t / 37) * 0.03;
       crate.rotation.z = Math.sin(t / 53) * 0.04;
@@ -1154,10 +1459,17 @@ const LENS_FROM = 0.93;
 export function chimneyTop(pos: Point): { at: Point; height: number } {
   return { at: { x: pos.x + ROOF.chimney.x * S, y: pos.y + ROOF.chimney.z * S }, height: ROOF.chimney.y + ROOF.chimney.height };
 }
-/** Seam spacing along a belt, px. */
-const SEAM = 30;
-/** The belt surface of the kit's conveyor-sides is 0.3 up, before the belts are flattened. */
-const SEAM_Y = BELT_LIFT + 0.3 * BELT_SQUASH + 0.005;
+/**
+ * A belt's cross-section, world units across (from its middle) and up: a frame under the deck, and a rail along
+ * each side standing a little proud of it, so a crate rides between the rails.
+ */
+const BELT = {
+  color: '#6d6d94',
+  frame: [[-0.44, BELT_LIFT], [0.44, BELT_LIFT], [0.44, BELT_TOP - 0.02], [-0.44, BELT_TOP - 0.02]] as Profile,
+  rail: (side: number): Profile => [[side * 0.43, BELT_TOP - 0.12], [side * 0.5, BELT_TOP - 0.12], [side * 0.5, BELT_TOP + 0.05], [side * 0.43, BELT_TOP + 0.05]],
+};
+/** The deck between the rails: half its width (world units), and how long its texture runs before repeating (px). */
+const DECK = { half: 0.43, length: 60 };
 /**
  * The hopper stands this high (world units), at this scale, on legs bolted to its sides: flat against the band
  * round the kit model (RIM.half out from its centre, up to RIM.top). A leg frame's posts are RIM.post thick each side.
