@@ -8,7 +8,7 @@ import { ALL_TRACKS, FREIGHT, HOPPER_DROP, JUNCTIONS, NET, YARD } from './belts'
 import { type Area, AREAS, H, HOPPER, OPERATOR, type Point, type Rect, W } from './layout';
 import { C, fillSquircle, RADIUS } from './paint';
 import { laid } from './laid';
-import { meshOf, model } from './models';
+import { meshOf, model, type SpaceName, spaceModel } from './models';
 import { HOPPER_FALL, type SceneView, type ViewCrate } from './scene';
 import { SPOTS, STACKS, WAREHOUSE_X, WORLD_W } from './warehouse';
 import { Tube, TUBE as TUBE_LINE, type TubeEnd } from './tube';
@@ -54,7 +54,8 @@ export interface FloorPlate {
 export const KIT = {
   /** A shade darker than the kit's belt surface (#9898bd). */
   seam: '#7a7aa3',
-  ground: '#26243a',
+  /** The planet: rust-brown dust round the factory. */
+  ground: '#2a1a17',
   /** The sides of a platform's slab, a shade darker than its floor tiles. */
   slab: '#4b4c7c',
   groundDark: '#2a2840',
@@ -142,6 +143,14 @@ function cornerTurn(from: number, to: number): number {
 }
 
 /** Places a model with its base centred on floor point p, turned by quarter turns clockwise (seen from above). */
+/** A key picked at random by weight, u in [0, 1). */
+function pick<K extends string>(weights: Record<K, number>, u: number): K {
+  const entries = Object.entries(weights) as [K, number][];
+  let left = u * entries.reduce((n, [, w]) => n + w, 0);
+  for (const [k, w] of entries) if ((left -= w) < 0) return k;
+  return entries[entries.length - 1][0];
+}
+
 function put(o: THREE.Object3D, p: Point, y = 0, turn = 0): THREE.Object3D {
   o.position.set(X(p.x), y, Z(p.y));
   o.rotation.y = -turn * (Math.PI / 2);
@@ -225,6 +234,7 @@ export class World3D {
     this.hopper();
     this.operator();
     this.tube();
+    this.wilds();
     this.cranes = {
       storage: this.jib(JIB.storage.post, JIB.storage.scale),
       freight: this.jib(JIB.freight.post, JIB.freight.scale),
@@ -270,7 +280,7 @@ export class World3D {
   }
 
   private ground(): void {
-    const g = new THREE.Mesh(new THREE.PlaneGeometry(WORLD_W / S + 80, H / S + 80), mat(KIT.ground));
+    const g = new THREE.Mesh(new THREE.PlaneGeometry((WORLD_W + WILDS.beyond * 3) / S, (H + WILDS.beyond * 3) / S), mat(KIT.ground));
     g.rotation.x = -Math.PI / 2;
     g.position.set(WORLD_W / S / 2, -SLAB - 0.02, H / S / 2);
     g.receiveShadow = true;
@@ -451,6 +461,35 @@ export class World3D {
     const box = new THREE.Box3().setFromObject(hut);
     for (const x of [box.min.x + SUPPORT.inset, box.max.x - SUPPORT.inset]) {
       for (const z of [box.min.z + SUPPORT.inset, box.max.z - SUPPORT.inset]) this.post({ x: x * S, y: z * S }, BELT_LIFT);
+    }
+  }
+
+  /**
+   * The planet round the factory: Space Kit rocks (some with glowing ore), craters, a fallen meteor and old bones,
+   * scattered on the ground at random (the same every load), clear of the platforms, the belts and the tube.
+   */
+  private wilds(): void {
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
+    const { factory, warehouse } = TUBE_LINE.mouths;
+    const tube = { x: factory.x, y: factory.y - WILDS.clear, w: warehouse.x - factory.x, h: WILDS.clear * 2 };
+    const near = (r: Rect, p: Point, by: number) => p.x > r.x - by && p.x < r.x + r.w + by && p.y > r.y - by && p.y < r.y + r.h + by;
+    const placed: { p: Point; r: number }[] = [];
+    const span = { x: -WILDS.beyond, y: -WILDS.beyond, w: WORLD_W + WILDS.beyond * 2, h: H + WILDS.beyond * 2 };
+    const count = Math.round((WILDS.density * span.w * span.h) / 1e6);
+    for (let i = 0; i < count * 25 && placed.length < count; i++) {
+      const p = { x: span.x + rnd() * span.w, y: span.y + rnd() * span.h };
+      const name = pick(WILDS.mix, rnd());
+      const size = (name.startsWith('crater') ? 2.4 : name === 'meteorHalf' ? 1.6 : 1.1) * (0.6 + rnd() * 0.9);
+      const r = (size * S) / 2;
+      if (this.floorRects.some((f) => near(f, p, r + WILDS.clear)) || near(tube, p, r)) continue;
+      if (ALL_TRACKS.some((t) => Math.hypot(t.at(t.project(p)).x - p.x, t.at(t.project(p)).y - p.y) < r + WILDS.clear)) continue;
+      if (placed.some((q) => Math.hypot(q.p.x - p.x, q.p.y - p.y) < q.r + r)) continue;
+      placed.push({ p, r });
+      const o = put(spaceModel(name), p, -SLAB);
+      o.rotation.y = rnd() * Math.PI * 2;
+      o.scale.setScalar(size);
+      this.scene.add(o);
     }
   }
 
@@ -1218,6 +1257,15 @@ const TUBE_SPAN = [TUBE_LINE.mouths.factory.x + BEND.radius * TUBE * S, TUBE_LIN
 const TUBE_EASE = 90;
 /** How rarely a crate flips end over end in the tube, and how rarely one that doesn't does a barrel roll. */
 const TUBE_RIDE = { flip: 0.12, roll: 0.1 };
+/** Rocks and craters on the ground, and the gap they keep round platforms and belts (px). */
+const WILDS = {
+  /** Rocks per million px² of ground, and how far past the world's edges they go (px): out past every corner of the view. */
+  density: 42,
+  beyond: 1000,
+  clear: 16,
+  /** What turns up, by weight: mostly plain rocks, glowing ore about one in ten, now and then a crater, meteor or bones. */
+  mix: { rocks: 8, rocksSmall: 8, rocksTall: 4, rocksOre: 1, rocksSmallOre: 1, rocksTallOre: 1, crater: 2, craterLarge: 1, meteorHalf: 1, alienBones: 1 } satisfies Partial<Record<SpaceName, number>>,
+};
 /** How deep a platform's slab is, world units: the ground lies this far below the floor. */
 const SLAB = 0.4;
 /**

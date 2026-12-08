@@ -58,7 +58,8 @@ web/
   scene.ts            Crate simulation (belts, piles, cranes, freight tube, warehouse, hopper drop); produces a SceneView, draws nothing
   world3d.ts          The 3D floor: Kit models placed from layout/belts, built once; crates, cranes, belt seams and lights follow
                       the SceneView every frame. Floor px (x, y) -> world (x / S, height, y / S)
-  models.ts           Loads the Kit models listed in MODEL_NAMES. The whole kit is in assets/factory-kit (CC0, Kenney)
+  models.ts           Loads the Kit models listed in MODEL_NAMES (assets/factory-kit) and the Space Kit rocks in SPACE_NAMES
+                      (assets/space-kit, OBJ, recoloured by material name). Both whole kits are CC0, Kenney
   overlay.ts          Flat labels on the 2D canvas, pinned to 3D points through the camera: crate tags, badges, tool signs
   laid.ts             Which stretch of each belt is laid (not the ends hidden under a junction)
   paint.ts            Palette and canvas helpers for the overlay and UI, section and machine-mode naming
