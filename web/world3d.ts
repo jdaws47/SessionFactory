@@ -374,6 +374,34 @@ function facing(c: SceneView['crates'][number]): number | undefined {
 }
 
 /**
+ * The operator: how far right of the operator's spot the chair stands (px), skin colour, arm segment length; the
+ * arm's pose typing, reaching for the mug and drinking (radians: shoulder forward-and-up `sz` and out `sx`, elbow
+ * `ez`); the keyboard's distance out under the hands (world units), typing speed (radians/s), and how often and how
+ * long a sip is (s).
+ */
+/** A pose of the operator's arm: see PERSON. */
+interface Pose3 {
+  sz: number;
+  sx: number;
+  ez: number;
+}
+/** The operator's desk top's height, and the mug's height (world units). */
+const DESK_TOP = 0.65;
+const MUG = { h: 0.14 };
+const PERSON = {
+  at: 24,
+  skin: '#e9b98f',
+  arm: 0.24,
+  type: { sz: 0.45, sx: 0, ez: 1.12 },
+  reach: { sz: 0.5, sx: -0.55, ez: 0.95 },
+  drink: { sz: 0.35, sx: -0.35, ez: 2.45 },
+  keys: 0.42,
+  tapRate: 18,
+  sipEvery: 14,
+  sip: 3.2,
+};
+
+/**
  * Junction turntables: radius (world units, inside the housing's walls), the drum's colour, and how much of a crate's
  * crossing its turn is squeezed into (see facing).
  */
@@ -441,6 +469,16 @@ export class World3D {
   private readonly decks: { map: THREE.Texture; travelled: (view: SceneView) => number }[] = [];
   private readonly deckTexture = deckTexture();
   private readonly turntableTexture = turntableTexture();
+  /** The operator's moving parts. */
+  private person?: {
+    body: THREE.Object3D;
+    head: THREE.Object3D;
+    arms: { shoulder: THREE.Object3D; elbow: THREE.Object3D; hand: THREE.Object3D }[];
+    mug: THREE.Object3D;
+    /** Mug centre from the right hand while held, and where it stands on the desk (set on the first update). */
+    grip?: THREE.Vector3;
+    rest?: THREE.Vector3;
+  };
   /** Each junction's turntable deck, and where it stands. */
   private readonly turntables: { plate: THREE.Object3D; at: Point }[] = [];
   private readonly beltMat = mat(BELT.color, { flatShading: true });
@@ -709,6 +747,61 @@ export class World3D {
     }
   }
 
+  /**
+   * The operator types, hands tapping out of step, and every PERSON.sipEvery seconds lifts the mug from beside the
+   * keyboard for a sip, head tipped back, then puts it down and types on. `t` in ms.
+   */
+  private updateOperator(t: number): void {
+    const o = this.person;
+    if (!o) return;
+    const right = o.arms[1];
+    const pose = (arm: (typeof o.arms)[number], q: Pose3) => {
+      arm.shoulder.rotation.z = q.sz;
+      arm.shoulder.rotation.x = q.sx;
+      arm.elbow.rotation.z = q.ez;
+    };
+    const handAt = () => {
+      o.body.updateMatrixWorld(true);
+      return right.hand.getWorldPosition(new THREE.Vector3());
+    };
+    // Where the mug stands: just out from the right hand as it reaches for it, on the desk.
+    if (!o.grip) {
+      pose(right, PERSON.reach);
+      const hand = handAt();
+      o.grip = new THREE.Vector3(0.05, DESK_TOP + MUG.h / 2 - hand.y, 0);
+      o.rest = hand.add(o.grip);
+    }
+    const sec = t / 1000;
+    const u = (sec % PERSON.sipEvery) / PERSON.sip;
+    // Reach for the mug, lift it, drink, put it back where it was, back to the keys.
+    const legs: [number, Pose3, Pose3][] = [
+      [0.2, PERSON.type, PERSON.reach],
+      [0.4, PERSON.reach, PERSON.drink],
+      [0.6, PERSON.drink, PERSON.drink],
+      [0.8, PERSON.drink, PERSON.reach],
+      [1, PERSON.reach, PERSON.type],
+    ];
+    const leg = u < 1 ? legs.findIndex(([end]) => u < end) : -1;
+    const ease = (f: number) => f * f * (3 - 2 * f);
+    const mix = (a: Pose3, b: Pose3, f: number): Pose3 => ({ sz: a.sz + (b.sz - a.sz) * f, sx: a.sx + (b.sx - a.sx) * f, ez: a.ez + (b.ez - a.ez) * f });
+    const tap = (i: number) => -Math.max(0, Math.sin(sec * PERSON.tapRate + i * 2.1)) * 0.07;
+    pose(o.arms[0], { ...PERSON.type, ez: PERSON.type.ez + tap(0) });
+    let drinking = 0;
+    if (leg < 0) pose(right, { ...PERSON.type, ez: PERSON.type.ez + tap(1) });
+    else {
+      const [end, a, b] = legs[leg];
+      const f = ease((u - (leg ? legs[leg - 1][0] : 0)) / (end - (leg ? legs[leg - 1][0] : 0)));
+      pose(right, mix(a, b, f));
+      drinking = leg === 2 ? 1 : leg === 1 ? f : leg === 3 ? 1 - f : 0;
+    }
+    o.head.rotation.z = 0.3 * drinking;
+    // In the hand from picking it up to setting it down; otherwise where it was put.
+    const held = leg >= 1 && leg <= 3;
+    o.mug.position.copy(held ? handAt().add(o.grip!) : o.rest!);
+    o.mug.rotation.z = 0.5 * drinking;
+  }
+
+
   /** Scrolls every belt's deck on by as far as its section has run. */
   private updateBelts(view: SceneView): void {
     for (const d of this.decks) d.map.offset.y = -d.travelled(view) / DECK.length;
@@ -908,25 +1001,100 @@ export class World3D {
     this.belt(new Track([{ x: HOPPER_DROP.x, y: HOPPER.y }, HOPPER_DROP]), 0, len, () => intake.sectionOf(0), (v, section) => v.travelled(intake, section), -len);
   }
 
-  /** You, the operator: a little figure in a hard hat at a desk with a monitor, beside the front of the dock. */
+  /**
+   * You, the operator, beside the front of the dock: sitting at a desk with a monitor, in a hard hat, typing, now and
+   * then reaching for a sip of coffee (see updateOperator). Built facing the desk (+x); limbs are capsules.
+   */
   private operator(): void {
     const at = (dx: number, dy: number) => ({ x: X(OPERATOR.x + dx), z: Z(OPERATOR.y + dy) });
+    const suit = mat(KIT.orange);
+    const dark = mat(KIT.dark);
+    const skin = mat(PERSON.skin);
+    const limb = (r: number, len: number, m: THREE.Material) => {
+      const o = new THREE.Mesh(new THREE.CapsuleGeometry(r, len, 4, 10), m);
+      o.castShadow = true;
+      return o;
+    };
     const person = new THREE.Group();
-    const legs = box(0.26, 0.42, 0.18, mat(KIT.dark));
-    legs.position.y = 0.21;
-    const body = box(0.36, 0.42, 0.24, mat(KIT.orange));
-    body.position.y = 0.63;
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.15, 12, 8), mat('#f1c6a0'));
-    head.position.y = 0.98;
-    const hat = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.17, 0.09, 12), mat(KIT.amber));
-    hat.position.y = 1.08;
-    for (const o of [head, hat]) o.castShadow = true;
-    person.add(legs, body, head, hat);
-    const p = at(0, 0);
+    const p = at(PERSON.at, 0);
     person.position.set(p.x, 0, p.z);
-    // Facing the desk, to the right.
-    person.rotation.y = -Math.PI / 2;
+    // Chair: a seat on a post and a foot, its back behind.
+    const seat = box(0.34, 0.05, 0.36, dark);
+    seat.position.set(0.02, 0.44, 0);
+    const back = box(0.05, 0.36, 0.32, dark);
+    back.position.set(-0.17, 0.66, 0);
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.4, 8), dark);
+    post.position.set(0.02, 0.22, 0);
+    const foot = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.03, 16), dark);
+    foot.position.set(0.02, 0.015, 0);
+    person.add(seat, back, post, foot);
+    // Legs: thighs forward along the seat, shins down under the desk.
+    for (const side of [-1, 1]) {
+      const thigh = limb(0.065, 0.26, dark);
+      thigh.rotation.z = -Math.PI / 2;
+      thigh.position.set(0.15, 0.52, side * 0.09);
+      const shin = limb(0.055, 0.36, dark);
+      shin.position.set(0.31, 0.27, side * 0.09);
+      const boot = box(0.16, 0.07, 0.09, dark);
+      boot.position.set(0.35, 0.035, side * 0.09);
+      person.add(thigh, shin, boot);
+    }
+    const torso = limb(0.14, 0.24, suit);
+    torso.position.set(0.02, 0.77, 0);
+    torso.rotation.z = -0.08;
+    torso.scale.z = 1.25;
+    const head = new THREE.Group();
+    head.position.set(0.05, 1.04, 0);
+    const face = new THREE.Mesh(new THREE.SphereGeometry(0.1, 16, 12), skin);
+    face.position.y = 0.08;
+    // A hard hat: a tall dome with a ridge over the top, a lip all round and a short peak at the front.
+    const yellow = mat(KIT.amber);
+    const dome = new THREE.Mesh(new THREE.SphereGeometry(0.115, 16, 8, 0, Math.PI * 2, 0, Math.PI / 2), yellow);
+    dome.position.y = 0.1;
+    dome.scale.y = 1.15;
+    const ridge = new THREE.Mesh(new THREE.TorusGeometry(0.115, 0.012, 6, 16, Math.PI), yellow);
+    ridge.position.y = 0.1;
+    ridge.scale.y = 1.15;
+    const lip = new THREE.Mesh(new THREE.CylinderGeometry(0.125, 0.125, 0.012, 20), yellow);
+    lip.position.y = 0.1;
+    const peak = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.012, 16, 1, false, 0, Math.PI), yellow);
+    peak.position.set(0.06, 0.1, 0);
+    for (const o of [face, dome, ridge, lip, peak]) o.castShadow = true;
+    head.add(face, dome, ridge, lip, peak);
+    person.add(torso, head);
+    // Arms: shoulder and elbow joints turned by updateOperator; z is the arm's swing forward and up.
+    const arms = [-1, 1].map((side) => {
+      const shoulder = new THREE.Group();
+      shoulder.position.set(0.03, 0.96, side * 0.2);
+      const upper = limb(0.05, PERSON.arm, suit);
+      upper.position.y = -PERSON.arm / 2;
+      const elbow = new THREE.Group();
+      elbow.position.y = -PERSON.arm;
+      const fore = limb(0.045, PERSON.arm, suit);
+      fore.position.y = -PERSON.arm / 2;
+      const hand = new THREE.Mesh(new THREE.SphereGeometry(0.045, 10, 8), skin);
+      hand.position.y = -PERSON.arm - 0.02;
+      elbow.add(fore, hand);
+      shoulder.add(upper, elbow);
+      person.add(shoulder);
+      return { shoulder, elbow, hand };
+    });
     this.scene.add(person);
+    // On the desk: a keyboard under the hands and a mug by the right one.
+    const keys = box(0.14, 0.02, 0.36, mat(KIT.groundDark));
+    keys.position.set(p.x + PERSON.keys, DESK_TOP + 0.01, p.z);
+    const mug = new THREE.Group();
+    const red = mat(KIT.red);
+    const cup = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.058, MUG.h, 14), red);
+    const coffee = new THREE.Mesh(new THREE.CylinderGeometry(0.056, 0.056, 0.005, 14), mat('#3b2416'));
+    coffee.position.y = MUG.h / 2 - 0.004;
+    const handle = new THREE.Mesh(new THREE.TorusGeometry(0.035, 0.012, 6, 10), red);
+    handle.position.z = 0.068;
+    for (const o of [cup, handle]) o.castShadow = true;
+    mug.add(cup, coffee, handle);
+    this.scene.add(keys, mug);
+    this.person = { body: person, head, arms, mug };
+    this.updateOperator(0);
     const d = at(40, 0);
     const desk = box(0.6, 0.06, 1.1, mat(KIT.lavender));
     desk.position.set(d.x, 0.62, d.z);
@@ -1243,6 +1411,7 @@ export class World3D {
     this.updateMachines(view, t, opts);
     this.updateCranes(view);
     this.updateBelts(view);
+    this.updateOperator(t);
     this.updateTurntables(view);
     this.renderer.render(this.scene, this.camera);
   }
