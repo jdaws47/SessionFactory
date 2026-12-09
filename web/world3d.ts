@@ -513,6 +513,7 @@ export class World3D {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.scene.background = new THREE.Color(KIT.ground);
     this.camera = new THREE.OrthographicCamera(-W / S / 2, W / S / 2, H / S / 2, -H / S / 2, -200, 400);
+    this.camera.layers.enable(GLASS_LAYER);
     this.lights();
     this.ground();
     const walled = this.backWalls([...WALLED.map((a) => AREAS[a]), STACKS.platform]);
@@ -539,13 +540,24 @@ export class World3D {
 
   private lights(): void {
     this.scene.add(new THREE.HemisphereLight('#e6e8ff', '#4a4466', 2.2));
-    const sun = new THREE.DirectionalLight('#fff1dc', 2.8);
+    // Shadow maps only know blocked or not, so the sun is two lights from one place: most of it is blocked by solid
+    // things only, and the rest by the glass tube too. Under the glass the sun is a little dimmer; under anything solid
+    // it is gone.
+    this.sun(2.8 * (1 - TUBE_SHADOW), [4096, 2048], false);
+    this.sun(2.8 * TUBE_SHADOW, [2048, 1024], true);
+  }
+
+  private sun(intensity: number, map: [number, number], glass: boolean): void {
+    const sun = new THREE.DirectionalLight('#fff1dc', intensity);
     // From the upper left and a little behind, well off the camera's line of sight, so shadows fall to the right where
     // you can see them.
     sun.position.set(WORLD_W / S / 2 - 40, 60, H / S / 2 - 15);
     sun.target.position.set(WORLD_W / S / 2, 0, H / S / 2);
     sun.castShadow = true;
-    sun.shadow.mapSize.set(4096, 2048);
+    sun.shadow.mapSize.set(...map);
+    // A shadow camera on layer 0 alone falls back to the main camera's layers (glass included), so each sun names its
+    // own: layer 0 plus a layer of its own that nothing is on, and the glass's for the faint one.
+    sun.shadow.camera.layers.enable(glass ? GLASS_LAYER : SOLID_SHADOW_LAYER);
     sun.shadow.bias = -0.0005;
     sun.shadow.normalBias = 0.04;
     // The shadow box is fitted round the whole world (both screens, and as high as anything stands) as the sun sees it.
@@ -1119,12 +1131,14 @@ export class World3D {
       if (o instanceof THREE.Mesh && (o.material as THREE.Material).transparent) glass = (o.material as THREE.MeshStandardMaterial).clone();
     });
     if (glass) glass.opacity = 0.3;
-    // The kit's glass is nearly invisible from up here: a little more of it shows, and it throws no shadow.
+    // The kit's glass is nearly invisible from up here: a little more of it shows. It lives on its own layer, so only
+    // the faint part of the sun casts its shadow (see lights).
     const glaze = (piece: THREE.Object3D) =>
       piece.traverse((o) => {
         if (!(o instanceof THREE.Mesh) || !(o.material as THREE.Material).transparent) return;
         o.material = glass ?? o.material;
-        o.castShadow = false;
+        o.castShadow = true;
+        o.layers.set(GLASS_LAYER);
       });
     for (const end of ['factory', 'warehouse'] as const) {
       // The kit's bend turned up on its end: its mouth (BEND.mouth along from its origin) points at the sky, and its
@@ -1728,6 +1742,13 @@ function tubePoint(to: TubeEnd, d: number): THREE.Vector3 {
   const b = X(far.x) - dir * r;
   return new THREE.Vector3(a + (b - a) * u, centre, z);
 }
+
+/** How dark the glass tube's shadow is, next to a solid one's (0..1). */
+const TUBE_SHADOW = 0.15;
+/** The glass tube's layer: the camera draws it, but only the faint sun casts its shadow. */
+const GLASS_LAYER = 1;
+/** Empty: only marks the main sun's shadow camera as having layers of its own (see sun). */
+const SOLID_SHADOW_LAYER = 2;
 
 /** The freight tube: the kit's glass pipe at this scale (its bore clears a crate wiggling through it). */
 const TUBE = 1.3;
