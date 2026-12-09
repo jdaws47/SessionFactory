@@ -56,6 +56,9 @@ src/server/
 web/
   layout.ts           Fixed 1600x900 floor: areas and props
   scene.ts            Crate simulation (belts, piles, cranes, freight tube, warehouse, hopper drop); produces a SceneView, draws nothing
+  piles.ts            The one stacking model, for every crane yard (storage, warehouse): a crate is in a pile from set-down
+                      to lift-off and its level is its place in it. Cranes only lift off the top; a buried crate is dug out
+                      (the ones on it go aside and come back), the same way in every yard
   world3d.ts          The 3D floor: Kit models placed from layout/belts and belts swept along their tracks, built once; crates
                       (turning with the belt under them), cranes, scrolling belt decks, end rollers, junction turntables and lights follow
                       the SceneView every frame. Floor px (x, y) -> world (x / S, height, y / S)
@@ -89,7 +92,7 @@ place it can stop without being in anyone's way, or none (railway-style interloc
 belt cell they set a crate down on, and only start a job they can finish. Nothing eases through or gives way on a
 timer: when crates gridlock, fix the rule or the layout that let them.
 
-Placement vs motion: the server decides where every crate goes (`placement.ts`, sent as `CrateView.placement`); the page only animates crates there and never picks a spot or an order. The loading dock too, with conveyors only: crates queue on a dead-ended entrance belt and only ever move up it; in the gap ahead of every spot a splitter sends a chute down to a return lane back to the loop, so any crate leaves down its own spot's chute. Crates resting in the way of one that arrived out of turn step aside: down their chutes, round the loop, and back in behind it.
+Placement vs motion: the server decides where every crate goes (`placement.ts`, sent as `CrateView.placement`); the page only animates crates there and never picks a spot or an order. The loading dock too, with conveyors only: crates queue on a dead-ended entrance belt and only ever move up it; in the gap ahead of every spot a splitter sends a chute down to a return lane back to the loop, so any crate leaves down its own spot's chute. Crates resting in the way of one that arrived out of turn step aside: down their chutes, round the loop, and back in behind it. Only crane yards (storage, warehouse) pile crates up. On a belt a spot holds one crate: past an area's spots, crates take its places to wait (`ZoneNet.waits`, on the zone's own belt), then have no place (slot -1): they ride round the loop until one frees (new crates bound for intake wait in the hopper).
 
 Zones: `intake` (started, no prompt yet) → `working` (prompt / tool use) → `alert` (permission prompt, question, elicitation) → `dock` (turn finished) → `storage` (session ended or process gone). Archived crates leave the floor for the Warehouse. On the floor, `alert` has no area of its own: the crate stays in its assembler, which is drawn jammed (`placement.areaOf`).
 

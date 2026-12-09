@@ -3,6 +3,7 @@
  * badges, machine tool signs and the hopper's hint (area titles are painted on the floor, see world3d.ts). Each is pinned to a 3D point through
  * the camera, so it follows the camera when it pans.
  */
+import { NET } from './belts';
 import { AREAS, type Area, HOPPER } from './layout';
 import { C, crateColor, fillSquircle, minutes, RADIUS, short } from './paint';
 import type { SceneView, ViewCrate } from './scene';
@@ -88,7 +89,11 @@ function drawLabels(ctx: CanvasRenderingContext2D, world: World3D, view: SceneVi
   }
 
   for (const c of view.crates) {
-    if (c.covered || c.falling || c.phase === 'tube' || c.phase === 'toFreight') continue;
+    if (c.falling || c.phase === 'tube' || c.phase === 'toFreight') continue;
+    // Buried in a pile, a crate shows its tag only when pointed at, selected, or found by the search.
+    if (c.covered && !c.found && c.id !== opts.hover && c.id !== opts.selected) continue;
+    // Shelved in the warehouse, a crate shows its tag only when pointed at, selected, or found by the search.
+    if (c.phase === 'yard' && !c.held && !c.found && c.id !== opts.hover && c.id !== opts.selected) continue;
     tags.push({ id: c.id, ...tag(ctx, world, view, c, c.id === opts.hover, c.id === opts.selected) });
   }
   ctx.restore();
@@ -121,7 +126,12 @@ function floorLabels(world: World3D, view: SceneView): void {
 /** Draws a crate's tag and returns where its plates are, for clicking. */
 function tag(ctx: CanvasRenderingContext2D, world: World3D, view: SceneView, c: ViewCrate, hover: boolean, selected: boolean): { x: number; y: number; w: number; h: number } {
   const top = World3D.crateBase(c) + LEVEL;
-  const p = world.toScreen({ x: c.x, y: c.y }, top);
+  // Dock spots are closer together than a tag is long: every other parked crate's tag goes below it instead.
+  const resting = !c.moving && !c.held && c.phase === 'floor';
+  const spot = resting ? NET.dock.slots.findIndex((s) => Math.abs(s.pos.x - c.x) < 2 && Math.abs(s.pos.y - c.y) < 2) : -1;
+  const below = spot % 2 === 1;
+  const p = world.toScreen({ x: c.x, y: c.y }, below ? World3D.crateBase(c) : top);
+  if (below) p.y += 22;
   const right = world.toScreen({ x: c.x + 18, y: c.y }, top);
   const brief = c.moving && !hover && !selected;
   const text = short(c.crate.label, brief ? 12 : 22);
@@ -135,7 +145,7 @@ function tag(ctx: CanvasRenderingContext2D, world: World3D, view: SceneView, c: 
   if (!c.moving && !c.held && c.crate.zone === 'dock' && c.phase === 'floor') {
     ctx.font = TAG_FONT;
     const wait = minutes(view.now - c.crate.zoneSince);
-    plate(ctx, p.x - ctx.measureText(wait).width / 2 - 7, p.y - 30, wait, { fill: 'rgba(26,24,38,0.7)', ink: C.dim });
+    plate(ctx, p.x - ctx.measureText(wait).width / 2 - 7, below ? p.y + 10 : p.y - 30, wait, { fill: 'rgba(26,24,38,0.7)', ink: C.dim });
   }
   return { x: left, y: p.y - 8, w: x - left, h: 16 };
 }

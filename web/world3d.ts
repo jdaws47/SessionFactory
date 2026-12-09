@@ -1400,7 +1400,8 @@ export class World3D {
     const rest = (c.stands === 'floor' ? 0 : BELT_TOP) + c.level * LEVEL;
     // Blended by how far it is lifted: once up, what is under it (belt, floor, pile) no longer matters, so it never
     // jumps as the crane carries it from one to the other.
-    return rest + (CARRY - rest) * c.lift;
+    // (Off the top of a pile taller than the carrying height, it is carried no lower than it was.)
+    return rest + (Math.max(CARRY, rest) - rest) * c.lift;
   }
 
   render(view: SceneView, t: number, opts: { hover: string | null; selected: string | null }): void {
@@ -1569,7 +1570,10 @@ export class World3D {
       const raised = rig.top - 1.4;
       // Over one of the tube's mouths it never lowers: it waits there to catch a crate at the height it carries one.
       const overMouth = Object.values(TUBE_LINE.mouths).some((m) => Math.abs(c.pos.x - m.x) < 1 && Math.abs(c.pos.y - m.y) < 1);
-      const clawY = held ? World3D.crateBase(held) + LEVEL : overMouth ? CARRY + LEVEL : raised + (BELT_TOP + LEVEL - raised) * c.claw;
+      // Reaching for a crate, it lowers onto that crate's top (on a belt, or up a pile), not through what is under it.
+      const next = c.collecting ? view.crates.find((v) => v.id === c.collecting) : undefined;
+      const reach = next ? World3D.crateBase(next) + LEVEL : BELT_TOP + LEVEL;
+      const clawY = held ? World3D.crateBase(held) + LEVEL : overMouth ? CARRY + LEVEL : raised + (reach - raised) * c.claw;
       rig.lift.position.set(X(c.pos.x), rig.top, Z(c.pos.y));
       // The magnet's underside is 0.9 below its origin; the chain (1.1 long, from 0.25 down) stretches to reach it.
       const drop = rig.top - (clawY + 0.9);

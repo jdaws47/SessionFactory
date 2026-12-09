@@ -162,8 +162,19 @@ export interface ZoneNet {
    */
   exit?: { track: Track; chutes: { track: Track; mergeS: number }[] };
   slots: Slot[];
+  /**
+   * Places on the zone's own belt, short of its spots, where crates with no spot free wait for one (front first). A
+   * spot is never shared: a crate with no spot and no place to wait rides round the loop until one frees.
+   */
+  waits: TrackSlot[];
   entryLoopS: number;
   exitLoopS: number;
+}
+
+/** A spot (or, past the zone's spots, a place to wait: see ZoneNet.waits). Slot -1 is riding the loop, which has none. */
+export function slotAt(ref: SlotRef): Slot {
+  const z = NET[ref.zone];
+  return ref.slot < z.slots.length ? z.slots[ref.slot] : z.waits[ref.slot - z.slots.length];
 }
 
 /** Loop ends sit far enough in that a crate rounding the bend stays on screen (half a crate is 59px). */
@@ -237,11 +248,39 @@ function stubSlot(track: Track, busY: number, pos: Point): StubSlot {
   };
 }
 
-function zone(points: Point[], makeSlots: (t: Track) => Slot[]): ZoneNet {
+/** Spacing of the places to wait along a belt, and how far they keep from a junction (a crate's reach plus its housing). */
+const WAIT_GAP = 45;
+const WAIT_CLEAR = 50;
+/** How close another belt may come to a place to wait: a crate's width (32px, see layout.ts) and a margin. */
+const WAIT_NEAR = 40;
+
+/**
+ * Places to wait on a belt, front first: back from `before` (a distance along it) to no nearer its start than `after`,
+ * leaving out any where a waiting crate would touch one of the `others` belts (it would hold up crates on them).
+ */
+function waitsBefore(track: Track, before: number, after: number, others: Track[] = []): TrackSlot[] {
+  const near = (p: Point) =>
+    others.some((t) => {
+      for (let s = 0; s <= t.total; s += 4) {
+        const q = t.at(s);
+        if (Math.abs(q.x - p.x) < WAIT_NEAR && Math.abs(q.y - p.y) < WAIT_NEAR) return true;
+      }
+      return false;
+    });
+  const out: TrackSlot[] = [];
+  for (let s = before; s >= after; s -= WAIT_GAP) if (!near(track.at(s))) out.push({ kind: 'track', pos: track.at(s), s });
+  return out;
+}
+
+function zone(points: Point[], makeSlots: (t: Track) => Slot[], waits = false): ZoneNet {
   const track = belt(points);
+  const slots = makeSlots(track);
+  // The assemblers' crates wait on the way in, ahead of the first branch off to a machine.
+  const first = Math.min(...slots.map((sl) => (sl.kind === 'stub' ? sl.divergeS : Infinity)));
   return {
     track,
-    slots: makeSlots(track),
+    slots,
+    waits: waits ? waitsBefore(track, first - WAIT_CLEAR, WAIT_CLEAR, slots.flatMap((sl) => (sl.kind === 'stub' ? [sl.in, sl.out] : []))) : [],
     entryLoopS: LOOP.project(track.pts[0]),
     exitLoopS: LOOP.project(track.pts[track.pts.length - 1]),
   };
@@ -255,9 +294,12 @@ function hopperLine(): ZoneNet {
   const corner = { x: HOPPER_DROP.x, y: LANE_TOP };
   const track = belt([HOPPER_DROP, corner, { x: HOPPER_DROP.x + R, y: LANE_TOP }]);
   const exitLoopS = LOOP.project(track.pts[track.pts.length - 1]);
+  const slots = trackSlots(track, [{ x: HOPPER_DROP.x, y: 324 }]);
   return {
     track,
-    slots: trackSlots(track, [{ x: HOPPER_DROP.x, y: 324 }]),
+    slots,
+    // New crates wait on the chute down from the hopper, clear of the next one coming out of it.
+    waits: waitsBefore(track, slots[0].s - WAIT_GAP, HOPPER_S + WAIT_CLEAR),
     entryLoopS: exitLoopS,
     exitLoopS,
   };
@@ -273,6 +315,8 @@ const TOP_ROWS = [148, 292];
 export const MACHINE_COLUMNS = [450, 675, 900];
 
 export const HOPPER_DROP: Point = { x: 145, y: 220 };
+/** Where crates come out of the hopper onto the intake belt (the start of it). */
+export const HOPPER_S = 0;
 /** Far enough from the return lane's climb that the entrance's turn down in front of the front spot joins the lane on a straight. */
 export const DOCK_FRONT_X = 325;
 export const DOCK_Y = 585;
@@ -283,11 +327,13 @@ export const DOCK_IN_X = 1130;
 export const DOCK_OUT_X = 111;
 /**
  * Spot to spot. Each crate sits centred between the splitters either side of it; a leaving crate drives forward until
- * it is over the splitter ahead (half a spot on) and turns down there, still clear of the crate parked in front: a
- * crate's width with the interlocking's margin (116px), plus half a belt cell (a crate stands anywhere within 4px of
- * its cell's centre).
+ * it is over the splitter ahead (half a spot on) and turns down there, still clear of the crate parked in front: at
+ * least the interlocking's reach (a crate's width plus half a belt cell, 36px) apart. Half a spot also keeps a parked
+ * crate clear of the junction housings either side of it.
  */
-const DOCK_SPACING = 240;
+const DOCK_SPACING = 90;
+/** As many spots as fit between the front spot and the entrance's turn down from the loop. */
+const DOCK_SPOTS = Math.floor((DOCK_IN_X - 85 - DOCK_FRONT_X) / DOCK_SPACING) + 1;
 /** How far ahead of its spot a spot's splitter (and chute) sits: halfway to the next spot. */
 const CHUTE_AHEAD = DOCK_SPACING / 2;
 
@@ -298,7 +344,7 @@ const CHUTE_AHEAD = DOCK_SPACING / 2;
  * splitter and down its chute; crates moving up to fill a spot roll straight past the splitters.
  */
 function dockLine(): ZoneNet {
-  const spotsAt = [0, 1, 2, 3].map((i) => ({ x: DOCK_FRONT_X + i * DOCK_SPACING, y: DOCK_Y }));
+  const spotsAt = Array.from({ length: DOCK_SPOTS }, (_, i) => ({ x: DOCK_FRONT_X + i * DOCK_SPACING, y: DOCK_Y }));
   const front = spotsAt[0];
   // The entrance carries on past the front spot and turns down half a spot in front of it, the same distance as
   // every other spot's splitter, then joins the return lane: that turn is the front spot's way out.
@@ -337,6 +383,7 @@ function dockLine(): ZoneNet {
     track: entrance,
     exit: { track: lane, chutes },
     slots,
+    waits: [],
     entryLoopS: LOOP.project(entrance.pts[0]),
     exitLoopS: LOOP.project(lane.pts[lane.pts.length - 1]),
   };
@@ -397,13 +444,12 @@ function craneYard(track: Track): CraneSlot[] {
 
 export const NET: Record<Area, ZoneNet> = {
   intake: hopperLine(),
-  working: zone(topZoneTrack(310, 1040, TOP_BUS), (t) => TOP_ROWS.flatMap((y) => MACHINE_COLUMNS.map((x) => stubSlot(t, TOP_BUS, { x, y })))),
+  working: zone(topZoneTrack(310, 1040, TOP_BUS), (t) => TOP_ROWS.flatMap((y) => MACHINE_COLUMNS.map((x) => stubSlot(t, TOP_BUS, { x, y }))), true),
   freight: zone(bottomZoneTrack(FREIGHT.inX, FREIGHT.outX, FREIGHT.busY), freightStation),
   dock: dockLine(),
   storage: zone(topZoneTrack(YARD.inX, YARD.outX, YARD.busY), craneYard),
 };
 
-export const HOPPER_S = 0;
 
 /** Draw order: slot branches under zone belts, zone belts under the main loop; a belt is drawn under the belt it merges into. */
 export const ALL_TRACKS: Track[] = [
@@ -475,9 +521,19 @@ function on(track: Track, pts: Point[]): Waypoint[] {
   return pts.map((p) => ({ x: p.x, y: p.y, track }));
 }
 
+/** A full lap of the loop from distance s along it, for a crate with nowhere to go yet. */
+function lap(s: number): Waypoint[] {
+  return on(LOOP, LOOP.between(s, s + LOOP.total));
+}
+
+/** From the loop at distance s on to a slot, or (slot -1) round the loop. */
+function loopTo(s: number, to: SlotRef): Waypoint[] {
+  return to.slot < 0 ? lap(s) : [...on(LOOP, LOOP.between(s, NET[to.zone].entryLoopS)), ...arrive(to.zone, to.slot)];
+}
+
 function leave(zoneName: Area, slot: number): Waypoint[] {
   const z = NET[zoneName];
-  const s = z.slots[slot];
+  const s = slotAt({ zone: zoneName, slot });
   // Out of the dock: down its spot's chute and along the return lane.
   if (z.exit) return downChute(slot);
   if (s.kind === 'stub') return [s.pos, ...on(s.out, s.out.pts), ...on(z.track, z.track.between(s.mergeS, z.track.total))];
@@ -487,7 +543,7 @@ function leave(zoneName: Area, slot: number): Waypoint[] {
 
 function arrive(zoneName: Area, slot: number): Waypoint[] {
   const z = NET[zoneName];
-  const s = z.slots[slot];
+  const s = slotAt({ zone: zoneName, slot });
   if (s.kind === 'stub') return [...on(z.track, z.track.between(0, s.divergeS)), ...on(s.in, s.in.pts), s.pos];
   if (s.kind === 'crane') return [...on(z.track, z.track.between(0, s.pickupS)), s.pickup, { ...s.pos, crane: zoneName }];
   return [...on(z.track, z.track.between(0, s.s)), s.pos];
@@ -519,7 +575,7 @@ export function leaveDockFrom(s: number, to: SlotRef): Waypoint[] {
   const next = turns.filter((t) => t.at >= s - 1).sort((a, b) => a.at - b.at)[0];
   const chute = next.chute.track;
   const rest = chute === lane ? on(lane, lane.pts) : [...(chute === z.track ? [] : on(chute, chute.pts)), ...on(lane, lane.between(next.chute.mergeS, lane.total))];
-  return [...on(z.track, z.track.between(s, next.at)), ...rest, ...on(LOOP, LOOP.between(z.exitLoopS, NET[to.zone].entryLoopS)), ...arrive(to.zone, to.slot)];
+  return [...on(z.track, z.track.between(s, next.at)), ...rest, ...loopTo(z.exitLoopS, to)];
 }
 
 export interface SlotRef {
@@ -531,37 +587,44 @@ export interface SlotRef {
  * Belt path between two slots. Moving forward along the same zone belt stays on it; anything else goes
  * round the loop. `lap` forces the trip round the loop even back to the same spot (clearing the way out).
  */
-export function travel(from: SlotRef, to: SlotRef, lap = false): Waypoint[] {
-  const a = NET[from.zone].slots[from.slot];
-  const b = NET[to.zone].slots[to.slot];
-  if (from.zone === to.zone && from.slot === to.slot && !lap) return [b.pos];
+export function travel(from: SlotRef, to: SlotRef, roundLoop = false): Waypoint[] {
+  const a = slotAt(from);
+  if (to.slot < 0) return [...leave(from.zone, from.slot), ...lap(NET[from.zone].exitLoopS)];
+  const b = slotAt(to);
+  const track = NET[to.zone].track;
+  if (from.zone === to.zone && from.slot === to.slot && !roundLoop) return [b.pos];
   if (from.zone === to.zone && a.kind === 'crane' && b.kind === 'crane') return [a.pos, { ...b.pos, crane: to.zone }];
-  if (from.zone === to.zone && a.kind === 'track' && b.kind === 'track' && b.s >= a.s && !lap) {
-    return [...on(NET[to.zone].track, NET[to.zone].track.between(a.s, b.s)), b.pos];
+  if (from.zone === to.zone && a.kind === 'track' && b.kind === 'track' && b.s >= a.s && !roundLoop) {
+    return [...on(track, track.between(a.s, b.s)), b.pos];
   }
-  return [...leave(from.zone, from.slot), ...on(LOOP, LOOP.between(NET[from.zone].exitLoopS, NET[to.zone].entryLoopS)), ...arrive(to.zone, to.slot)];
+  // From a place to wait on to a spot along the same belt.
+  if (from.zone === to.zone && a.kind === 'track' && b.kind === 'stub' && b.divergeS >= a.s && !roundLoop) {
+    return [...on(track, track.between(a.s, b.divergeS)), ...on(b.in, b.in.pts), b.pos];
+  }
+  return [...leave(from.zone, from.slot), ...loopTo(NET[from.zone].exitLoopS, to)];
 }
 
-/** Route that carries on along a zone's belt from distance s, out onto the loop, and on to a slot. */
+/**
+ * Route that carries on along a zone's belt from distance s to a slot: straight to it when it is further along the same
+ * belt, otherwise out onto the loop and round to it.
+ */
 export function onwardFrom(zoneName: Area, s: number, to: SlotRef): Waypoint[] {
   const z = NET[zoneName];
-  return [...on(z.track, z.track.between(s, z.track.total)), ...on(LOOP, LOOP.between(z.exitLoopS, NET[to.zone].entryLoopS)), ...arrive(to.zone, to.slot)];
+  const b = to.zone === zoneName && to.slot >= 0 ? slotAt(to) : undefined;
+  if (b?.kind === 'stub' && b.divergeS >= s) return [...on(z.track, z.track.between(s, b.divergeS)), ...on(b.in, b.in.pts), b.pos];
+  if (b?.kind === 'track' && b.s >= s && !z.exit) return [...on(z.track, z.track.between(s, b.s)), b.pos];
+  return [...on(z.track, z.track.between(s, z.track.total)), ...loopTo(z.exitLoopS, to)];
 }
 
 /** Route from a point on the main loop (distance loopS) to a slot: used to turn a crate round before it enters a zone. */
 export function fromLoop(loopS: number, to: SlotRef): Waypoint[] {
-  return [...on(LOOP, LOOP.between(loopS, NET[to.zone].entryLoopS)), ...arrive(to.zone, to.slot)];
+  return loopTo(loopS, to);
 }
 
 /** Path for a brand-new crate dropped from the hopper onto the intake belt. */
 export function fromHopper(to: SlotRef): Waypoint[] {
   const intake = NET.intake;
-  const b = NET[to.zone].slots[to.slot];
-  if (to.zone === 'intake' && b.kind === 'track' && b.s >= HOPPER_S) return [HOPPER_DROP, ...on(intake.track, intake.track.between(HOPPER_S, b.s)), b.pos];
-  return [
-    HOPPER_DROP,
-    ...on(intake.track, intake.track.between(HOPPER_S, intake.track.total)),
-    ...on(LOOP, LOOP.between(intake.exitLoopS, NET[to.zone].entryLoopS)),
-    ...arrive(to.zone, to.slot),
-  ];
+  const b = to.slot < 0 ? undefined : slotAt(to);
+  if (to.zone === 'intake' && b?.kind === 'track' && b.s >= HOPPER_S) return [HOPPER_DROP, ...on(intake.track, intake.track.between(HOPPER_S, b.s)), b.pos];
+  return [HOPPER_DROP, ...on(intake.track, intake.track.between(HOPPER_S, intake.track.total)), ...loopTo(intake.exitLoopS, to)];
 }

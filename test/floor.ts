@@ -1,5 +1,5 @@
 import type { CrateView } from '../src/shared/types';
-import { BELT_SPEED, NET } from '../web/belts';
+import { BELT_SPEED, slotAt } from '../web/belts';
 import { CRATE_H, CRATE_W } from '../web/layout';
 import { sectionKey } from '../web/paint';
 import { Scene, type Sprite } from '../web/scene';
@@ -16,12 +16,15 @@ export interface FloorRun {
   /** Crates still on their way once the floor has had time to settle. */
   stuck: string[];
   overlapFrames: number;
-  /** The biggest single-frame move of any crate, in px. */
+  /** The biggest single-frame move of any crate, in px, and which crate and frame. */
   worstJump: number;
+  jumpAt: string;
   /** Crates not standing exactly on their server spot once settled. */
   misplaced: string[];
   /** The first time a crate moved without its belt section carrying it (or further than the belt ran), if ever. */
   offBelt?: string;
+  /** The first time a crane lifted a crate from under another, or a piled crate sank, in any yard, if ever. */
+  pileFault?: string;
 }
 
 /**
@@ -45,7 +48,9 @@ export function runFloor(seed: number, count = 12, every = 70, { archive = false
   let worstPair = '';
   let overlapFrames = 0;
   let worstJump = 0;
+  let jumpAt = '';
   let offBelt: string | undefined;
+  let pileFault: string | undefined;
   const prev = new Map<string, { x: number; y: number }>();
   // Pairs stacked in a pile overlap by design until they have first moved apart: crates on the same spot, and a
   // crate landing on (or lifting off) a pile.
@@ -77,7 +82,19 @@ export function runFloor(seed: number, count = 12, every = 70, { archive = false
       riding.set(id, { x: s.x, y: s.y, key: sectionKey(target.track, target.track.sectionOf(target.track.project(s))) });
     }
     const ran = new Map(internals.beltOffset);
+    // Every yard's piles before the frame: a crane only ever lifts a crate off the top, and a piled crate never sinks.
+    const yards = Object.values(internals.yards);
+    const piledBefore = yards.map((y) => ({ y, holding: y.crane.holding, was: new Map(y.piles.stacks.flatMap((st, index) => st.map((id, level) => [id, { index, level, top: level === st.length - 1 }] as const))) }));
     scene.update(dt);
+    for (const { y, holding, was } of piledBefore) {
+      if (pileFault) break;
+      const now = y.crane.holding;
+      if (now && now !== holding && was.get(now)?.top === false) pileFault = `${now} lifted from under another at frame ${f}`;
+      for (const [id, w] of was) {
+        const at = y.piles.where(id);
+        if (at?.index === w.index && at.level !== w.level) pileFault = `${id} sank from level ${w.level} to ${at.level} at frame ${f}`;
+      }
+    }
     for (const [id, was] of riding) {
       const s = internals.sprites.get(id);
       if (!s || offBelt) continue;
@@ -95,9 +112,13 @@ export function runFloor(seed: number, count = 12, every = 70, { archive = false
         const ox = Math.max(0, CRATE_W - Math.abs(a.x - b.x));
         const oy = Math.max(0, CRATE_H - Math.abs(a.y - b.y));
         const o = (ox * oy) / (CRATE_W * CRATE_H);
-        const sameSpot = a.at.zone === b.at.zone && a.at.slot === b.at.slot && (settled(a) || settled(b));
-        const stacked = Math.abs(a.x - b.x) < 1 && Math.abs(a.y - b.y) < 1;
-        if (sameSpot || stacked || landing(a, b) || landing(b, a)) piled.add(key);
+        // Only crane yards pile crates up (and new crates wait in the hopper together): on a belt nothing stacks.
+        const pa = internals.yards.storage.piles.where(ia);
+        const pb = internals.yards.storage.piles.where(ib);
+        const yard = (!!pa && pa.index === pb?.index) || (a.at.zone === 'storage' && b.at.zone === 'storage');
+        const sameSpot = yard && a.at.slot === b.at.slot && (settled(a) || settled(b));
+        const stacked = (yard || (a.inHopper && b.inHopper)) && Math.abs(a.x - b.x) < 1 && Math.abs(a.y - b.y) < 1;
+        if (sameSpot || stacked || (yard && (landing(a, b) || landing(b, a)))) piled.add(key);
         if (o === 0) piled.delete(key);
         if (piled.has(key)) continue;
         if (o > 0.1) overlapFrames++;
@@ -111,20 +132,26 @@ export function runFloor(seed: number, count = 12, every = 70, { archive = false
       // Nothing ever jumps: a frame's move is at most the fastest belt or crane speed allows.
       const before = prev.get(id);
       const moved = before ? Math.hypot(sp.x - before.x, sp.y - before.y) : 0;
-      if (before && sp.phase !== 'tube' && sp.phase !== 'yard') worstJump = Math.max(worstJump, moved);
+      if (before && sp.phase !== 'tube' && sp.phase !== 'yard' && moved > worstJump) {
+        worstJump = moved;
+        jumpAt = `${id} at frame ${f}`;
+      }
       prev.set(id, { x: sp.x, y: sp.y });
     }
   }
-  const stuck = [...internals.sprites.entries()].filter(([, s]) => s.path.length || s.next).map(([id]) => id);
+  // Crates with no place yet ride the loop (or wait in the hopper) for good: they aren't stuck.
+  const noPlace = (s: Sprite) => s.at.slot < 0;
+  const stuck = [...internals.sprites.entries()].filter(([, s]) => !noPlace(s) && (s.path.length || s.next)).map(([id]) => id);
   // Once settled, every crate on the floor stands exactly on the spot the server gave it.
   const misplaced = crates
     .filter((c) => !c.archived)
     .filter((c) => {
       const p = placed.get(c.id)!;
       const sp = internals.sprites.get(c.id)!;
-      const spot = NET[p.area as Exclude<typeof p.area, 'warehouse'>].slots[p.slot].pos;
+      if (p.slot < 0) return sp.at.zone !== p.area || sp.at.slot !== p.slot;
+      const spot = slotAt({ zone: p.area as Exclude<typeof p.area, 'warehouse'>, slot: p.slot }).pos;
       return sp.x !== spot.x || sp.y !== spot.y || sp.at.zone !== p.area || sp.at.slot !== p.slot;
     })
     .map((c) => c.id);
-  return { worst, worstPair, stuck, overlapFrames, worstJump, misplaced, offBelt };
+  return { worst, worstPair, stuck, overlapFrames, worstJump, jumpAt, misplaced, offBelt, pileFault };
 }

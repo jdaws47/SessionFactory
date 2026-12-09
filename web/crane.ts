@@ -97,6 +97,16 @@ export class Crane {
     this.queue.push({ id, to: { x: to.x, y: to.y }, from: from && { x: from.x, y: from.y } });
   }
 
+  /** Whether it has a job for this crate (queued, under way or holding it). */
+  has(id: string): boolean {
+    return this.job?.id === id || this.queue.some((j) => j.id === id);
+  }
+
+  /** The crate it is on its way to pick up (not yet holding it). */
+  get collecting(): string | null {
+    return this.job && !this.holding ? this.job.id : null;
+  }
+
   /** The crate it is waiting for, lowered at its pickup point, until the crate is ready to grab. */
   get waitingFor(): string | null {
     return this.phase === 'grab' && !this.holding ? this.job!.id : null;

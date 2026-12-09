@@ -1,4 +1,4 @@
-import { type Point, W } from './layout';
+import { CRATE_H, CRATE_W, type Point, W } from './layout';
 import { TUBE } from './tube';
 
 /** The world is two screens wide: the factory, and the warehouse to its right. */
@@ -16,12 +16,17 @@ const MARGIN = { side: 44, edge: 50 };
 const TRACK = { left: PLATFORM.x + MARGIN.side, right: PLATFORM.x + PLATFORM.w - MARGIN.side, back: PLATFORM.y + MARGIN.edge, front: PLATFORM.y + PLATFORM.h - MARGIN.edge };
 /** Half a support's footprint, floor px (the kit crane's base at the scale world3d draws it). */
 const SUPPORT = { hw: 44, hd: 24 };
-/** Parks top-left in its own lane above the first row, the lift out along the arm clear of the crane's post. */
-const HOME = { x: TRACK.left + SUPPORT.hw, y: TRACK.back + 53 };
-const COLS = 10;
-const ROWS = 10;
-/** The field fills what the lift reaches: between the supports' ends of travel, and from below the parking lane to the front support. */
-const FIELD = { x: TRACK.left + SUPPORT.hw, y: HOME.y + 27, right: TRACK.right - SUPPORT.hw, bottom: TRACK.front - SUPPORT.hd - 4 };
+/** Parks top-left in its own lane above the first row, the lift (30px tall) out along the arm clear of the crane's post. */
+const HOME = { x: TRACK.left + SUPPORT.hw, y: TRACK.back + SUPPORT.hd + 16 };
+const COLS = 20;
+const ROWS = 14;
+/**
+ * The field fills what the lift reaches, between the supports' ends of travel, centred between the two tracks: as
+ * deep as fits below the parking lane at the back, and as far in from the front.
+ */
+const MID = (TRACK.back + TRACK.front) / 2;
+const FIELD_HALF = Math.min(MID - (HOME.y + 15), TRACK.front - SUPPORT.hd - 4 - MID);
+const FIELD = { x: TRACK.left + SUPPORT.hw, y: MID - FIELD_HALF, right: TRACK.right - SUPPORT.hw, bottom: MID + FIELD_HALF };
 export const STACKS = {
   platform: PLATFORM,
   track: TRACK,
@@ -29,9 +34,6 @@ export const STACKS = {
   home: HOME,
   /** Spots over the tube are left out (see SPOTS). */
   field: { x: FIELD.x, y: FIELD.y, cols: COLS, rows: ROWS, cw: (FIELD.right - FIELD.x) / COLS, ch: (FIELD.bottom - FIELD.y) / ROWS },
-  /** Piles stand straight up in the 3D view, so a crate's floor spot is its stack's at every level; shown up to 4 high. */
-  lift: 0,
-  shownLevels: 4,
 };
 
 /** The tube, from the platform's edge to its mouth, which crate spots keep clear of. */
@@ -42,61 +44,19 @@ function gridCentre(col: number, row: number): Point {
   return { x: f.x + col * f.cw + f.cw / 2, y: f.y + row * f.ch + f.ch / 2 };
 }
 
-/** Every usable crate spot, column by column from the tube's side; spots that would sit on the tube are skipped. */
+/**
+ * Every usable crate spot, filled from the back of the warehouse (its right end, away from the tube) forward: column by
+ * column from the right, each column from the wall side. Spots on the tube are skipped.
+ */
 export const SPOTS: Point[] = Array.from({ length: STACKS.field.cols * STACKS.field.rows }, (_, i) =>
-  gridCentre(Math.floor(i / STACKS.field.rows), i % STACKS.field.rows),
+  gridCentre(STACKS.field.cols - 1 - Math.floor(i / STACKS.field.rows), i % STACKS.field.rows),
 ).filter((c) => {
   const t = TUBE_FOOTPRINT;
-  return c.x + 59 < t.x || c.x - 59 > t.x + t.w || c.y + 28 < t.y || c.y - 28 > t.y + t.h;
+  const hw = CRATE_W / 2 + 4;
+  const hh = CRATE_H / 2 + 4;
+  return c.x + hw < t.x || c.x - hw > t.x + t.w || c.y + hh < t.y || c.y - hh > t.y + t.h;
 });
 
 export function stackCentre(index: number): Point {
   return SPOTS[Math.min(index, SPOTS.length - 1)];
-}
-
-/** Where a crate at a given level of a stack sits. */
-export function stackSpot(index: number, level: number): Point {
-  const c = stackCentre(index);
-  const k = Math.min(level, STACKS.shownLevels - 1) * STACKS.lift;
-  return { x: c.x - k, y: c.y - k };
-}
-
-/**
- * Stacks of crates, one per spot. A crate goes on the spot the server placed it on (or, without one, on the lowest
- * stack, nearest the tube first); taking a crate out lets the ones above settle.
- */
-export class Stacks {
-  readonly stacks: string[][] = Array.from({ length: SPOTS.length }, () => []);
-
-  /** Puts a crate on the spot the server placed it on (or the first free one if it has no placement yet). */
-  place(id: string, spot?: number): { index: number; level: number } {
-    const found = this.where(id);
-    if (found && (spot === undefined || found.index === spot)) return found;
-    if (found) this.remove(id);
-    const lowest = Math.min(...this.stacks.map((s) => s.length));
-    let index = spot ?? this.stacks.findIndex((s) => s.length === lowest);
-    if (index < 0 || index >= this.stacks.length) index = this.stacks.length - 1;
-    this.stacks[index].push(id);
-    return { index, level: this.stacks[index].length - 1 };
-  }
-
-  remove(id: string): void {
-    for (const s of this.stacks) {
-      const i = s.indexOf(id);
-      if (i >= 0) s.splice(i, 1);
-    }
-  }
-
-  where(id: string): { index: number; level: number } | undefined {
-    for (let index = 0; index < this.stacks.length; index++) {
-      const level = this.stacks[index].indexOf(id);
-      if (level >= 0) return { index, level };
-    }
-    return undefined;
-  }
-
-  spotOf(id: string): Point | undefined {
-    const w = this.where(id);
-    return w ? stackSpot(w.index, w.level) : undefined;
-  }
 }

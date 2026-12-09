@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { assignPlacements, CAPACITY } from '../src/server/placement';
+import { NET } from '../web/belts';
 import type { Crate, Placement } from '../src/shared/types';
 
 let clock = 1000;
@@ -38,11 +39,31 @@ describe('server placement', () => {
     expect(['mid', 'new'].map((id) => at(q, id))).toEqual(['dock/0', 'dock/1']);
   });
 
-  it('piles extra dock crates on the last spot, newest on top', () => {
+  it('never piles crates on a belt: extra dock crates have no place (-1, riding the loop) until spots free, longest-waiting first', () => {
     const crates = Array.from({ length: CAPACITY.dock + 2 }, (_, i) => crate(`d${i}`, { zoneSince: i }));
     const p = place(crates);
     const last = CAPACITY.dock - 1;
-    expect([at(p, `d${last}`), at(p, `d${last + 1}`), at(p, `d${last + 2}`)]).toEqual([`dock/${last}#2`, `dock/${last}#1`, `dock/${last}#0`]);
+    expect([at(p, `d${last}`), at(p, `d${last + 1}`), at(p, `d${last + 2}`)]).toEqual([`dock/${last}`, 'dock/-1', 'dock/-1']);
+    crates[0].zone = 'working';
+    expect([at(place(crates), `d${last + 1}`), at(place(crates), `d${last + 2}`)]).toEqual([`dock/${last}`, 'dock/-1']);
+  });
+
+  it('with every assembler taken, crates wait on the belt in, in turn, then ride the loop; a freed assembler goes to the front waiter', () => {
+    const waits = NET.working.waits.length;
+    const cap = CAPACITY.working;
+    const crates = Array.from({ length: cap + waits + 1 }, (_, i) => crate(`w${i}`, { zone: 'working', zoneSince: i }));
+    const p = place(crates);
+    expect(crates.slice(cap).map((c) => at(p, c.id))).toEqual([...Array.from({ length: waits }, (_, k) => `working/${cap + k}`), 'working/-1']);
+    crates[0].zone = 'dock';
+    const q = place(crates);
+    expect(crates.slice(cap).map((c) => at(q, c.id))).toEqual(['working/0', ...Array.from({ length: waits }, (_, k) => `working/${cap + k}`)]);
+  });
+
+  it('new crates past intake\'s spot and its place to wait have none (they wait in the hopper)', () => {
+    const n = CAPACITY.intake + NET.intake.waits.length;
+    const crates = Array.from({ length: n + 1 }, (_, i) => crate(`i${i}`, { zone: 'intake', turns: 0, startedAt: i }));
+    const p = place(crates);
+    expect(crates.map((c) => at(p, c.id))).toEqual([...Array.from({ length: n }, (_, i) => `intake/${i}`), 'intake/-1']);
   });
 
   it('assemblers and storage are sticky: a crate keeps its spot when others come and go', () => {

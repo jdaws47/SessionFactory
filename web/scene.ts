@@ -1,13 +1,31 @@
 import type { CrateView } from '../src/shared/types';
-import { BELT_SPEED, FREIGHT, fromHopper, fromLoop, leaveDockFrom, onwardFrom, HOPPER_DROP, LOOP, NET, type SlotRef, type Track, travel, type Waypoint, YARD } from './belts';
+import { BELT_SPEED, FREIGHT, fromHopper, fromLoop, leaveDockFrom, onwardFrom, HOPPER_DROP, LOOP, NET, slotAt, type SlotRef, type Track, travel, type Waypoint, YARD } from './belts';
 import { type Area, CRATE_H, CRATE_W, HOPPER, type Point } from './layout';
 import { Crane } from './crane';
 import { CELL, cellNear, CELLS, CONFLICTS, REACH_X, REACH_Y, routeCells, SAFE } from './cells';
-import { STACKS, stackCentre, Stacks, stackSpot, WAREHOUSE_X } from './warehouse';
+import { Piles } from './piles';
+import { SPOTS, STACKS, WAREHOUSE_X } from './warehouse';
 import { Tube, TUBE, type TubeEnd } from './tube';
 import { awaitingReply, type MachineMode, modeOf, sectionKey } from './paint';
 
 /** One crate as the 3D view draws it (see Scene.view). */
+/** What the warehouse gantry is doing with a crate besides moving it between piles: shelving it, or sending it home. */
+type GantryJob = 'store' | 'fetch';
+
+type YardName = 'storage' | 'warehouse';
+
+/**
+ * A crane yard: crates piled on spots, served by one crane. Storage and the warehouse are both yards and stack the same
+ * way (see Piles): a crane only ever lifts a crate off the top of its pile.
+ */
+interface Yard {
+  name: YardName;
+  crane: Crane;
+  piles: Piles;
+  /** The pile a crate in this yard belongs on, while it stays in the yard (undefined once it is on its way out). */
+  home(id: string): number | undefined;
+}
+
 export interface ViewCrate {
   id: string;
   crate: CrateView;
@@ -33,6 +51,8 @@ export interface ViewCrate {
   under: number;
   /** Left out of a warehouse search. */
   faded: boolean;
+  /** Found by a warehouse search. */
+  found: boolean;
   /** A new crate still falling into the hopper: the share of its fall left (1 just dropped, 0 landed and out). */
   falling: number;
   /** Riding a belt: the way the belt runs under it (radians, floor px: atan2 of its direction). */
@@ -85,20 +105,28 @@ export interface Sprite {
   pileSize: number;
   /** When it came to rest where it is, as a running count (undefined while moving or lifted). */
   settled?: number;
-  /** Pile level a crate lowered by crane onto a factory pile lands at (set while the crane carries it). */
-  dropLift?: number;
+  /** The yard pile a crane is carrying the crate to, while it carries it there. */
+  dropOn?: { yard: YardName; index: number };
   /** Height in its pile as drawn (levels), easing towards its place so a crate is lifted onto the pile, not teleported. */
   lift?: number;
   /** Seconds spent waiting for the way to clear; the longest-waiting crates claim belt cells first. */
   waited?: number;
   /** A new crate falling into the hopper: seconds until it comes out onto the belt below (it holds still till then). */
   falling?: number;
+  /** A new crate with no place on the intake belt yet: it stays in the hopper until it has one. */
+  inHopper?: boolean;
 }
 
 /** Seconds a new crate takes to fall into the hopper and come out onto the intake belt under it. */
 export const HOPPER_FALL = 2.9;
 /** A crate held up this long (a full lap of the loop takes about 20s) is reported as a likely gridlock. */
 const GRIDLOCK_SECONDS = 60;
+
+/** Whether a warehouse search (lower-cased) matches a crate's label or Jira key. */
+function matches(c: CrateView, q: string): boolean {
+  return [c.label, c.jiraKey].some((f) => f?.toLowerCase().includes(q));
+}
+
 /** The main loop's sections, every one always running. */
 const LOOP_SECTIONS = LOOP.sections().map((_, i) => sectionKey(LOOP, i));
 
@@ -116,9 +144,21 @@ export class Scene {
   private cranes = { storage: new Crane(YARD.home, { pivot: YARD.post }), freight: new Crane(FREIGHT.home, { pivot: FREIGHT.post }) };
   readonly tube = new Tube();
   private gantry = new Crane(STACKS.home, { speed: 170, accel: 110, pause: 0.4, clawSeconds: 0.6 });
-  private stacks = new Stacks();
+  /** Storage and the warehouse: see Yard. */
+  private yards: Record<YardName, Yard> = {
+    storage: { name: 'storage', crane: this.cranes.storage, piles: new Piles(NET.storage.slots.map((slot) => slot.pos)), home: (id) => this.storageHome(id) },
+    warehouse: { name: 'warehouse', crane: this.gantry, piles: new Piles(SPOTS), home: (id) => this.warehouseHome(id) },
+  };
   /** Warehouse gantry jobs in progress: storing a crate caught from the tube, or fetching one to drop into it. */
-  private gantryJobs = new Map<string, 'store' | 'fetch'>();
+  private gantryJobs = new Map<string, GantryJob>();
+  /**
+   * Digging a crate out from under others: its yard and pile, the pile the crates on it go to and those crates (top one
+   * first). Once it has gone (or stays after all: `done`) they go back, and nothing else is set down on its pile until
+   * they are back. A yard digs out one crate at a time.
+   */
+  private digs = new Map<string, { yard: Yard; from: number; to: number; aside: string[]; done?: boolean }>();
+  /** Crates a yard's crane is moving from one of its piles to another, and the pile each goes to. */
+  private restack = new Map<string, { yard: Yard; to: number }>();
   /** Camera position along the two-screen world (0 = factory, WAREHOUSE_X = warehouse). */
   camX = 0;
   private camTarget = 0;
@@ -150,7 +190,7 @@ export class Scene {
       if (!c) {
         // Gone from the factory altogether: nothing may keep waiting on it.
         this.sprites.delete(id);
-        this.stacks.remove(id);
+        this.forget(id);
         this.gantryJobs.delete(id);
         if (this.tube.trip?.id === id) this.tube.clear();
         for (const crane of [...Object.values(this.cranes), this.gantry]) crane.cancel(id);
@@ -164,15 +204,212 @@ export class Scene {
       } else if (c.archived && s.homeward) {
         s.homeward = false;
         // Not fetched yet: it stays on its stack. (Once the gantry has it, it goes home and comes straight back.)
-        if (s.phase === 'yard' && this.gantryJobs.get(id) === 'fetch' && this.gantry.cancel(id)) this.abortTrip(id);
+        if (s.phase === 'yard' && this.gantryJobs.get(id) === 'fetch' && this.gantry.cancel(id)) {
+          this.abortTrip(id);
+          this.gantryJobs.delete(id);
+          this.endDig(id);
+        }
       }
     }
-    // Archived crates the floor has never seen (first load, history import) are already in the warehouse.
-    for (const c of crates) {
-      if (!c.archived || this.sprites.has(c.id)) continue;
-      const spot = this.stacks.place(c.id, this.warehouseSpot(c.id));
-      const pos = stackSpot(spot.index, spot.level);
+    // Archived crates the floor has never seen (first load, history import) are already in the warehouse, and crates
+    // placed straight onto storage spots are already piled there: bottom first, in the server's pile order.
+    const bottomFirst = (a: CrateView, b: CrateView) => (b.placement?.rank ?? 0) - (a.placement?.rank ?? 0);
+    const { storage, warehouse } = this.yards;
+    for (const c of crates.filter((c) => c.archived && !this.sprites.has(c.id)).sort(bottomFirst)) {
+      const index = warehouse.piles.push(c.id, this.warehouseSpot(c.id) ?? warehouse.piles.lowest());
+      const pos = warehouse.piles.centres[index];
       this.sprites.set(c.id, { ...pos, at: { zone: 'freight', slot: 0 }, currentTo: { zone: 'freight', slot: 0 }, path: [], phase: 'yard', pileRank: 0, pileSize: 1 });
+    }
+    for (const c of crates.filter((c) => this.storageHome(c.id) !== undefined && !storage.piles.where(c.id) && !this.heldBy(c.id)).sort(bottomFirst)) {
+      const s = this.sprites.get(c.id)!;
+      if (storage.piles.indexAt(s) === s.at.slot) storage.piles.push(c.id, s.at.slot);
+    }
+    this.reconcile();
+  }
+
+  /** Storage: the spot the server placed a crate on, once it is parked in the yard (no trip left). */
+  private storageHome(id: string): number | undefined {
+    const s = this.sprites.get(id);
+    return s && s.phase === 'floor' && s.at.zone === 'storage' && !s.path.length && !s.next ? s.at.slot : undefined;
+  }
+
+  /** Warehouse: the spot the server placed a shelved crate on (or the pile it is on, without one). */
+  private warehouseHome(id: string): number | undefined {
+    const s = this.sprites.get(id);
+    if (!s || s.phase !== 'yard' || s.homeward) return undefined;
+    const spot = this.warehouseSpot(id);
+    return spot === undefined ? this.yards.warehouse.piles.where(id)?.index : Math.min(spot, SPOTS.length - 1);
+  }
+
+  /** The yard whose piles a crate is in, if any. */
+  private yardOf(id: string): Yard | undefined {
+    return Object.values(this.yards).find((y) => y.piles.where(id));
+  }
+
+  /** The yard pile a crate rests on: the yard, the pile and its level in it. */
+  private pileOf(id: string): { yard: Yard; index: number; level: number } | undefined {
+    for (const yard of Object.values(this.yards)) {
+      const w = yard.piles.where(id);
+      if (w) return { yard, ...w };
+    }
+    return undefined;
+  }
+
+  /**
+   * Whether a crane may lift a crate now: only off the top of its pile (or when it is in no pile). A buried one is dug
+   * out first: the yard's crane moves the crates on it, the top one first, onto the nearest of the lowest other piles,
+   * and they go back once it has gone (see reconcile). Crates on it that are leaving the yard anyway aren't set aside:
+   * it waits for them to go. Crates set down on it while it is dug out go aside too. One dig at a time per yard, and none
+   * starts while the crane carries a crate onto that pile (it would land unaccounted for).
+   */
+  private liftable(yard: Yard, id: string): boolean {
+    const w = yard.piles.where(id);
+    if (!w || w.level === yard.piles.stacks[w.index].length - 1) return true;
+    const above = yard.piles.stacks[w.index].slice(w.level + 1).reverse().filter((o) => yard.home(o) !== undefined);
+    const dig = this.digs.get(id);
+    if (dig && !dig.done) {
+      for (const other of above.filter((o) => !this.moving(o))) {
+        this.moveTo(yard, other, dig.to);
+        if (!dig.aside.includes(other)) dig.aside.push(other);
+      }
+      return false;
+    }
+    if ([...this.digs.values()].some((d) => d.yard === yard)) return false;
+    const carried = yard.crane.holding ? this.sprites.get(yard.crane.holding)?.dropOn : undefined;
+    if (carried?.yard === yard.name && carried.index === w.index) return false;
+    const keepClear = new Set([w.index, yard.home(id)]);
+    const others = yard.piles.stacks.map((st, i) => ({ i, h: st.length })).filter((o) => !keepClear.has(o.i));
+    if (!others.length) return false;
+    const lowest = Math.min(...others.map((o) => o.h));
+    const here = yard.piles.centres[w.index];
+    const dist = (i: number) => Math.hypot(yard.piles.centres[i].x - here.x, yard.piles.centres[i].y - here.y);
+    const to = others.filter((o) => o.h === lowest).sort((a, b) => dist(a.i) - dist(b.i))[0].i;
+    for (const other of above) this.moveTo(yard, other, to);
+    this.digs.set(id, { yard, from: w.index, to, aside: above });
+    return false;
+  }
+
+  /** Whether a crate's move to another pile is under way: queued with its yard's crane, or in its claw. */
+  private moving(id: string): boolean {
+    const move = this.restack.get(id);
+    return !!move && move.yard.crane.has(id);
+  }
+
+  /** Queues a yard's crane to move a crate from its pile onto the top of another. */
+  private moveTo(yard: Yard, id: string, to: number): void {
+    yard.crane.cancel(id);
+    this.restack.set(id, { yard, to });
+    yard.crane.request(id, yard.piles.centres[to]);
+  }
+
+  /**
+   * A dug-out crate has gone (or stays after all): moves of the crates set aside that haven't been picked up yet are
+   * called off (they never left), and the rest go back on its pile (see reconcile).
+   */
+  private endDig(id: string): void {
+    const d = this.digs.get(id);
+    if (!d || d.done) return;
+    d.done = true;
+    for (const other of d.aside) {
+      if (d.yard.piles.where(other)?.index === d.from && d.yard.crane.cancel(other)) this.restack.delete(other);
+    }
+    this.reconcile();
+  }
+
+  /** A crate gone from the factory: out of every pile, move and dig. */
+  private forget(id: string): void {
+    for (const yard of Object.values(this.yards)) yard.piles.remove(id);
+    this.restack.delete(id);
+    for (const d of this.digs.values()) d.aside = d.aside.filter((o) => o !== id);
+    this.endDig(id);
+    this.digs.delete(id);
+    this.reconcile();
+  }
+
+  /**
+   * A crane has lifted a crate off a pile: it leaves the pile, held at the level it was at. A crate being dug out has
+   * gone from its pile, so its dig is over.
+   */
+  private liftOff(): void {
+    for (const yard of Object.values(this.yards)) {
+      const id = yard.crane.holding;
+      const w = id ? yard.piles.where(id) : undefined;
+      const s = id ? this.sprites.get(id) : undefined;
+      if (!id || !w || !s) continue;
+      s.lift = w.level;
+      yard.piles.remove(id);
+      const move = this.restack.get(id);
+      if (move) s.dropOn = { yard: yard.name, index: move.to };
+      this.endDig(id);
+    }
+  }
+
+  /** A crane has set a crate down on a yard pile: it is on top of it now (and any trip after sets off from there). */
+  private setDown(yard: Yard, id: string, s: Sprite, index: number): void {
+    this.restack.delete(id);
+    const i = yard.piles.push(id, index);
+    Object.assign(s, { ...yard.piles.centres[i], lift: yard.piles.stacks[i].length - 1, dropOn: undefined });
+    if (yard === this.yards.storage) {
+      const here = { zone: 'storage' as const, slot: i };
+      s.currentTo = here;
+      if (s.next) s.next = { path: travel(here, s.next.to), to: s.next.to };
+    }
+    this.reconcile();
+  }
+
+  /**
+   * Whether a yard's crane may start a job for a crate: never to lift one off from under another; while a dig goes on,
+   * never to set one down on the pile its crates are set aside on, nor (once the dug crate has gone) on the pile it was
+   * dug out of, until they are back.
+   */
+  private pileFree(to: Point, id: string): boolean {
+    const yard = this.yardOf(id);
+    if (yard && !yard.piles.onTop(id)) return false;
+    if (this.heldBy(id)) return true;
+    return ![...this.digs.values()].some((d) => {
+      if (d.aside.includes(id)) return false;
+      const index = d.yard.piles.indexAt(to);
+      return index === d.to || (d.done && index === d.from);
+    });
+  }
+
+  /**
+   * Every crate resting on a pile that isn't its own (set aside while another was dug out, or moved to another spot by
+   * the server) is carried to its own pile by the yard's crane once nothing is on top of it; buried, it is dug out
+   * first. Crates set aside for a dig still going on stay put. Run whenever piles or the server's spots change.
+   */
+  private reconcile(): void {
+    // A move whose crane job was called off (rerouted, or the crate left) is forgotten.
+    for (const id of [...this.restack.keys()]) if (!this.moving(id)) this.restack.delete(id);
+    // A dig is over once every crate set aside that belongs back on the pile is back.
+    for (const [id, d] of this.digs) {
+      const back = (o: string) => !this.sprites.has(o) || d.yard.home(o) !== d.from || d.yard.piles.where(o)?.index === d.from;
+      if (d.done && d.aside.every(back)) this.digs.delete(id);
+    }
+    // A dig going on carries on: crates on top whose moves were called off go aside again, and a crate dug out only
+    // to go to its own pile goes there once it is on top (one leaving the yard goes with its own trip).
+    for (const [id, d] of this.digs) {
+      if (d.done || !this.liftable(d.yard, id)) continue;
+      const home = d.yard.home(id);
+      const at = d.yard.piles.where(id)?.index;
+      if (home !== undefined && at !== undefined && home !== at && !this.moving(id)) this.moveTo(d.yard, id, home);
+    }
+    for (const yard of Object.values(this.yards)) {
+      const stay = new Set([...this.digs.entries()].filter(([, d]) => d.yard === yard && !d.done).flatMap(([id, d]) => [id, ...d.aside]));
+      const misplaced = (id: string, index: number) => this.restack.has(id) || (yard.home(id) ?? index) !== index;
+      for (const [index, stack] of yard.piles.stacks.entries()) {
+        for (let level = stack.length - 1; level >= 0; level--) {
+          const id = stack[level];
+          const home = yard.home(id);
+          if (stay.has(id) || this.heldBy(id) || this.gantryJobs.has(id)) continue;
+          // Moving off a pile it has since been buried in: called off until it is on top again.
+          if (this.restack.has(id) && level < stack.length - 1 && yard.crane.cancel(id)) this.restack.delete(id);
+          if (this.restack.has(id) || home === undefined || home === index) continue;
+          // Under crates that are leaving anyway: it waits for them rather than digging.
+          if (stack.slice(level + 1).some((o) => misplaced(o, index))) continue;
+          if (this.liftable(yard, id)) this.moveTo(yard, id, home);
+        }
+      }
     }
   }
 
@@ -189,9 +426,10 @@ export class Scene {
   inspect() {
     return {
       sprites: this.sprites,
-      gantryJobs: this.gantryJobs as ReadonlyMap<string, 'store' | 'fetch'>,
+      gantryJobs: this.gantryJobs as ReadonlyMap<string, GantryJob>,
       cranes: this.cranes,
       gantry: this.gantry,
+      yards: this.yards as Readonly<Record<YardName, { readonly crane: Crane; readonly piles: Piles }>>,
       tube: this.tube,
       drawOrder: () => this.drawOrder(),
       pileOffset: (s: Sprite) => this.pileOffset(s),
@@ -213,27 +451,24 @@ export class Scene {
       const moving = s.path.length > 0 || !!s.next;
       let at: Point = { x: s.x, y: s.y };
       let level = 0;
-      if (s.phase === 'yard' && !holder) {
-        const w = this.stacks.where(id);
-        if (w) {
-          at = stackCentre(w.index);
-          level = Math.min(w.level, STACKS.shownLevels - 1);
-        }
-      } else if (holder && this.gantryJobs.has(id) && !this.overMouth(at)) {
-        // On the gantry over the warehouse floor: lowered onto (or lifted off) its stack.
-        const w = this.stacks.where(id);
-        level = w ? Math.min(w.level, STACKS.shownLevels - 1) : 0;
+      const pile = holder ? undefined : this.pileOf(id);
+      if (pile) {
+        at = pile.yard.piles.centres[pile.index];
+        level = pile.level;
       } else if (s.phase === 'tube' && !holder) {
         level = 0;
       } else if (!holder) {
-        level = s.lift ?? this.pileLevel(s);
+        level = s.lift ?? this.pileLevel(id, s);
       } else {
-        // On a crane: the pile level it was lifted off, or is being lowered onto.
-        level = s.dropLift ?? s.lift ?? 0;
+        // On a crane: the level it was lifted off, until it is over the pile it goes to; then the level it lands at there.
+        const onto = s.dropOn && this.yards[s.dropOn.yard].piles;
+        const c = onto && onto.centres[s.dropOn!.index];
+        const over = !!c && Math.abs(c.x - at.x) < 1 && Math.abs(c.y - at.y) < 1;
+        level = over ? onto!.stacks[s.dropOn!.index].length : (s.lift ?? 0);
       }
       const near = (p: Point) => Math.abs(p.x - at.x) < 2 && Math.abs(p.y - at.y) < 2;
       const overMouth = !!holder && this.overMouth(at);
-      const onGantry = !!holder && this.gantryJobs.has(id) && !overMouth;
+      const onGantry = !!holder && (this.gantryJobs.has(id) || this.restack.has(id)) && !overMouth;
       const trip = this.tube.trip?.id === id && s.phase === 'tube' && !holder ? this.tube.trip : undefined;
       const stands: ViewCrate['stands'] = trip
         ? 'tube'
@@ -254,9 +489,10 @@ export class Scene {
         phase: s.phase,
         moving,
         held: !!holder,
-        covered: parked && !away(s) && this.covered(s),
-        under: parked && s.phase === 'floor' ? this.restingPileMates(s).filter((o) => o.pileRank > s.pileRank).length : 0,
-        faded: !!q && s.phase === 'yard' && ![c.label, c.jiraKey].some((f) => f?.toLowerCase().includes(q)),
+        covered: pile ? pile.level < pile.yard.piles.stacks[pile.index].length - 1 : parked && !away(s) && this.covered(s),
+        under: pile ? pile.level : parked && s.phase === 'floor' ? this.restingPileMates(s).filter((o) => o.pileRank > s.pileRank).length : 0,
+        faded: !!q && s.phase === 'yard' && !matches(c, q),
+        found: !!q && s.phase === 'yard' && matches(c, q),
         falling: (s.falling ?? 0) / HOPPER_FALL,
         tube: trip && { u: trip.d / Tube.length, to: trip.to },
         heading: holder ? undefined : this.headingOf(s),
@@ -297,10 +533,10 @@ export class Scene {
     return this.camTarget === WAREHOUSE_X;
   }
 
-  /** The crates on the same warehouse stack as this one, top first. */
+  /** The crates on the same yard pile as this one, top first. */
   stackOf(id: string): string[] {
-    const w = this.stacks.where(id);
-    return w ? [...this.stacks.stacks[w.index]].reverse() : [id];
+    const p = this.pileOf(id);
+    return p ? [...p.yard.piles.stacks[p.index]].reverse() : [id];
   }
 
   /** The way the belt a crate is riding runs under it, if it is riding one. */
@@ -317,8 +553,22 @@ export class Scene {
 
   private place(c: CrateView, to: SlotRef, instant: boolean, pileRank: number, pileSize: number): void {
     let s = this.sprites.get(c.id);
+    if (!s && to.slot < 0 && to.zone === 'intake') {
+      // New, with no place on the intake belt yet: it waits in the hopper.
+      s = { x: HOPPER_DROP.x, y: HOPPER.y + HOPPER.h / 2, at: to, currentTo: to, path: [], phase: 'floor', pileRank, pileSize, falling: HOPPER_FALL, inHopper: true };
+      this.sprites.set(c.id, s);
+      return;
+    }
+    if (!s && to.slot < 0 && instant) {
+      // Already riding the loop when the page loads, spaced out along it.
+      const riders = [...this.sprites.values()].filter((o) => o.currentTo.slot < 0 && !o.inHopper).length;
+      const at = (NET[to.zone].exitLoopS + riders * 2 * REACH_X) % LOOP.total;
+      s = { ...LOOP.at(at), at: to, currentTo: to, path: fromLoop(at, to), phase: 'floor', pileRank, pileSize };
+      this.sprites.set(c.id, s);
+      return;
+    }
     if (!s) {
-      const pos = NET[to.zone].slots[to.slot].pos;
+      const pos = to.slot < 0 ? LOOP.at(NET[to.zone].exitLoopS) : slotAt(to).pos;
       if (instant) {
         s = { ...pos, at: to, currentTo: to, path: [], phase: 'floor', pileRank, pileSize };
       } else if (c.reactivationCount > 0) {
@@ -352,21 +602,25 @@ export class Scene {
     }
     s.pileRank = pileRank;
     s.pileSize = pileSize;
+    if (to.zone === 'storage' && this.yards.storage.piles.where(c.id)) {
+      // On a storage pile and staying in storage: the yard's crane moves it to its spot if that changed (see
+      // reconcile), and any trip out it was waiting to start is called off.
+      if (s.path.length || s.next) {
+        if (!this.restack.has(c.id)) this.cranes.storage.cancel(c.id);
+        this.release(`crane:${c.id}`);
+        this.endDig(c.id);
+      }
+      Object.assign(s, { at: to, currentTo: to, path: [], next: undefined });
+      return;
+    }
     if (s.at.zone !== to.zone || s.at.slot !== to.slot) this.go(s, to);
   }
 
-  /** Sends a sprite to a slot along the belts, after finishing the trip it is already on. */
-  /**
-   * Where a crane should set a crate down: on top of whatever is already there, so it lands where it will stay.
-   * Crates for a factory pile are lowered onto its top.
-   */
-  private dropPoint(id: string, s: Sprite, p: Point): Point {
-    const spot = NET[s.at.zone].slots[s.at.slot];
-    if (s.path.length !== 1 || spot.pos.x !== p.x || spot.pos.y !== p.y) return p;
-    const below = [...this.sprites.entries()].filter(([oid, o]) => oid !== id && o.phase === 'floor' && !o.path.length && !o.next && o.at.zone === s.at.zone && o.at.slot === s.at.slot).length;
-    const k = Math.min(below, 3);
-    s.dropLift = k;
-    return { x: p.x - k * 6, y: p.y - k * 6 };
+  /** Where a crane should set a crate down. Onto a storage spot, it is carried onto that pile (see dropOn). */
+  private dropPoint(s: Sprite, p: Point): Point {
+    const index = this.yards.storage.piles.indexAt(p);
+    if (index >= 0) s.dropOn = { yard: 'storage', index };
+    return p;
   }
 
   /**
@@ -400,8 +654,8 @@ export class Scene {
    * yard to `to` instead, when that yard's crane gives up the job. Undefined when there is no such hop ahead.
    */
   private ridePast(s: Sprite, to: SlotRef, from: number): Waypoint[] | undefined {
-    if (s.currentTo.zone === to.zone) return undefined;
-    const into = NET[s.currentTo.zone].slots[s.currentTo.slot];
+    if (s.currentTo.zone === to.zone || s.currentTo.slot < 0) return undefined;
+    const into = slotAt(s.currentTo);
     if (into.kind !== 'crane') return undefined;
     const craneAt = s.path.findIndex((w, i) => i >= from && w.crane === s.currentTo.zone && w.x === into.pos.x && w.y === into.pos.y);
     if (craneAt < 0) return undefined;
@@ -411,13 +665,69 @@ export class Scene {
     return [...kept, ...onward];
   }
 
+  /**
+   * A crate resting on a place to wait gives way to any crate it holds up (crates reach the zone in whatever order the
+   * loop brings them, not the order they were given spots): it rides on along its zone's belt, round the loop and back
+   * to its place.
+   */
+  private giveWay(blocked: Set<string>): void {
+    for (const id of blocked) {
+      for (const o of this.lastBlockers.get(id) ?? []) {
+        const w = this.sprites.get(o);
+        if (!w || w.path.length || w.next || this.heldBy(o) || w.phase !== 'floor' || w.at.slot < NET[w.at.zone].slots.length) continue;
+        const place = slotAt(w.at);
+        if (place.kind !== 'track' || w.at.zone === 'intake') continue;
+        w.path = onwardFrom(w.at.zone, place.s, w.at);
+        w.currentTo = w.at;
+      }
+    }
+  }
+
+  /**
+   * A crate riding the loop with no place yet: given one, it turns off for it from the loop (once it is on it); until
+   * then it keeps riding, a lap at a time.
+   */
+  private rideOn(s: Sprite): void {
+    if (s.currentTo.slot >= 0 || s.inHopper) return;
+    const i = s.path.findIndex((w) => w.track === LOOP);
+    if (s.at.slot < 0) {
+      s.currentTo = s.at;
+      const last = s.path[s.path.length - 1];
+      if (s.path.length < 3 && (!last || last.track === LOOP)) s.path.push(...fromLoop(LOOP.project(last ?? s), s.at).slice(1));
+      return;
+    }
+    if (i < 0 && s.path.length) return;
+    const kept = i <= 0 ? [] : s.path.slice(0, i);
+    const onward = fromLoop(LOOP.project(i <= 0 ? s : s.path[i]), s.at);
+    if (joins(s, kept, onward)) Object.assign(s, { path: [...kept, ...onward], next: undefined, currentTo: s.at });
+  }
+
   private go(s: Sprite, to: SlotRef): void {
     const same = (a: SlotRef, b: SlotRef) => a.zone === b.zone && a.slot === b.slot;
     const id = this.idOf(s);
+    if (s.inHopper) {
+      // Waiting in the hopper: it comes out once it has a place (anywhere but intake, it rides on through).
+      s.at = to;
+      if (to.slot >= 0 || to.zone !== 'intake') Object.assign(s, { inHopper: false, currentTo: to, path: fromHopper(to), next: undefined });
+      return;
+    }
+    if (s.currentTo.slot < 0) {
+      // Riding the loop: it turns off for its new place as soon as it can (see rideOn).
+      s.at = to;
+      this.rideOn(s);
+      return;
+    }
     // Waiting for a crane to lift it: the job is called off first. If the crane is already at it (or holding it), the
     // lift goes ahead and the crate sets off from where it is put down.
     const waitingFor = s.path[0]?.crane;
     if (this.heldBy(id) || (waitingFor && !this.craneFor(waitingFor).cancel(id))) {
+      // Being lifted out of a yard onto its belt: it sets off from there for the new place instead.
+      const drop = s.path[0];
+      const out = drop?.crane ? NET[drop.crane].slots.find((k) => k.kind === 'crane') : undefined;
+      if (out?.kind === 'crane' && !same(s.currentTo, to) && Math.hypot(drop.x - out.drop.x, drop.y - out.drop.y) < 1) {
+        Object.assign(s, { path: [drop, ...onwardFrom(drop.crane!, out.dropS, to)], next: undefined, currentTo: to, at: to });
+        return;
+      }
       // Bound for a crane yard further on (a crate turned round on its way to the tube): it rides past that yard.
       const past = same(s.currentTo, to) ? undefined : this.ridePast(s, to, 1);
       if (past) {
@@ -432,8 +742,34 @@ export class Scene {
       return;
     }
     if (waitingFor) this.release(`crane:${id}`);
+    // On a storage pile: it sets off from the pile it is on.
+    const pile = this.yards.storage.piles.where(id);
+    if (pile) {
+      const from = { zone: 'storage' as const, slot: pile.index };
+      Object.assign(s, { path: same(from, to) ? [] : travel(from, to), next: undefined, currentTo: to, at: to });
+      return;
+    }
+    // Riding up the dock's entrance and sent out of the dock (or round the loop): it leaves down the next chute ahead
+    // (its spot may already be someone else's, resting there).
+    const entrance = NET.dock.track;
+    const along = entrance.project(s);
+    const onEntrance = Math.hypot(entrance.at(along).x - s.x, entrance.at(along).y - s.y) < 2;
+    if ((to.zone !== 'dock' || to.slot < 0) && onEntrance && s.currentTo.zone === 'dock' && s.path.length) {
+      const out = leaveDockFrom(along, to);
+      if (joins(s, [], out)) {
+        Object.assign(s, { path: out, next: undefined, currentTo: to, at: to });
+        return;
+      }
+    }
+    // No place for it yet: once the trip it is on ends, it rides round the loop (see rideOn).
+    if (to.slot < 0) {
+      if (!s.path.length && !s.next) Object.assign(s, { path: travel(s.currentTo, to), currentTo: to });
+      else s.next = { path: travel(s.currentTo, to), to };
+      s.at = to;
+      return;
+    }
     // Waiting at a yard's pickup to be lifted in, and given another spot in the same yard: lifted to that one instead.
-    const yardSpot = NET[to.zone].slots[to.slot];
+    const yardSpot = slotAt(to);
     if (waitingFor && waitingFor === to.zone && s.currentTo.zone === to.zone && yardSpot.kind === 'crane' && s.path.length === 1) {
       s.path = [{ ...yardSpot.pos, crane: to.zone }];
       s.next = undefined;
@@ -464,12 +800,24 @@ export class Scene {
         return;
       }
     }
+    // On the way to an assembler but not turned off for it yet: it carries on along the belt instead (once it has
+    // turned off it goes through, as the branch only leads into the machine).
+    const into = s.currentTo.slot >= 0 ? slotAt(s.currentTo) : undefined;
+    const turnOff = into?.kind === 'stub' && !same(s.currentTo, to) ? s.path.findIndex((w) => w.track === into.in) : -1;
+    if (into?.kind === 'stub' && turnOff > 0) {
+      const kept = s.path.slice(0, turnOff);
+      const rest = onwardFrom(s.currentTo.zone, into.divergeS, to);
+      if (joins(s, kept, rest)) {
+        Object.assign(s, { path: [...kept, ...rest], next: undefined, currentTo: to, at: to });
+        return;
+      }
+    }
     // On the way into a crane yard (storage or freight) but not craned in yet: skip the hop and ride on.
     const past = this.ridePast(s, to, 0);
     if (past) {
       this.release(`crane:${id}`);
       s.path = past;
-      s.dropLift = undefined;
+      s.dropOn = undefined;
       s.next = undefined;
       s.currentTo = to;
       s.at = to;
@@ -552,9 +900,9 @@ export class Scene {
   }
 
   /**
-   * Whether `who` may hold `cell`: nobody else stands on or holds a conflicting cell. Crates resting on the spot a
-   * crate is heading for are its pile (it lands on top). A crate already touching another may always move away
-   * from where that one stands, even from the bottom of a pile: the belt pulls it out and the crates above drop down.
+   * Whether `who` may hold `cell`: nobody else stands on or holds a conflicting cell. Crates resting on the crane yard
+   * spot a crate is heading for are its pile (it lands on top); on a belt a spot holds one crate. A crate already
+   * touching another may always move away from where that one stands.
    */
   private cellFree(cell: number, who: string, owners: Map<number, Set<string>>): boolean {
     // A crane claims for the crate it carries: that crate's pile is its pile too.
@@ -566,7 +914,8 @@ export class Scene {
         const other = this.sprites.get(o);
         if (me && other && !this.heldBy(o)) {
           const resting = !other.path.length && !other.next;
-          if (resting && other.phase === 'floor' && other.at.zone === me.currentTo.zone && other.at.slot === me.currentTo.slot) continue;
+          const yardSpot = me.currentTo.slot >= 0 && slotAt(me.currentTo).kind === 'crane';
+          if (yardSpot && resting && other.phase === 'floor' && other.at.zone === me.currentTo.zone && other.at.slot === me.currentTo.slot) continue;
           // Touching as cells see it (the same reach as their conflicts), so no gap between "in the way" and "touching".
           const touching = Math.abs(other.x - me.x) < REACH_X && Math.abs(other.y - me.y) < REACH_Y;
           // ...only moving away from it, never further into it.
@@ -670,6 +1019,7 @@ export class Scene {
     this.stepAside();
     const allowed = this.claimCells(BELT_SPEED * dt);
     const blocked = new Set([...allowed].filter(([, d]) => d <= 0).map(([id]) => id));
+    this.giveWay(blocked);
     for (const [id, s] of this.sprites) {
       const was = s.waited ?? 0;
       s.waited = blocked.has(id) ? was + dt : 0;
@@ -691,10 +1041,17 @@ export class Scene {
     for (const k of this.running) this.beltOffset.set(k, (this.beltOffset.get(k) ?? 0) + BELT_SPEED * dt);
 
     for (const [id, s] of this.sprites) {
+      if (s.inHopper) continue;
       if (s.falling) {
         s.falling = Math.max(0, s.falling - dt);
         continue;
       }
+      if (!s.path.length && s.next && s.next.to.slot < 0) {
+        s.path = s.next.path;
+        s.currentTo = s.next.to;
+        s.next = undefined;
+      }
+      this.rideOn(s);
       const was = { x: s.x, y: s.y };
       let budget = Math.min(BELT_SPEED * dt, allowed.get(id) ?? Infinity);
       while (budget > 0 && (s.path.length || s.next)) {
@@ -707,7 +1064,12 @@ export class Scene {
         if (p.crane) {
           // Wait (belt stopped) until the crane comes over, picks the crate up and sets it down (or drops it into the
           // tube, once the tube is free for it: see free() below).
-          this.craneFor(p.crane).request(id, this.dropPoint(id, s, p));
+          // Off a pile only from the top: a buried crate is dug out first.
+          const yard = this.yardOf(id);
+          // A move to another pile it was waiting for is called off: it is leaving the yard.
+          if (yard && this.restack.has(id) && yard.crane.cancel(id)) this.restack.delete(id);
+          if (yard && (this.restack.has(id) || !this.liftable(yard, id))) break;
+          this.craneFor(p.crane).request(id, this.dropPoint(s, p));
           break;
         }
         const dx = p.x - s.x;
@@ -724,9 +1086,12 @@ export class Scene {
           budget = 0;
         }
       }
-      const level = this.pileLevel(s);
-      const lift = s.lift ?? level;
-      s.lift = Math.abs(level - lift) <= dt * 8 ? level : lift + Math.sign(level - lift) * dt * 8;
+      // Waiting for a crane, or on one, a crate keeps the height it was at when picked up (it is lifted from there).
+      if (!this.heldBy(id) && !s.path[0]?.crane) {
+        const level = this.pileLevel(id, s);
+        const lift = s.lift ?? level;
+        s.lift = Math.abs(level - lift) <= dt * 8 ? level : lift + Math.sign(level - lift) * dt * 8;
+      }
       const resting = !s.path.length && !s.next && !this.heldBy(id);
       if (this.heldBy(id) || s.x !== was.x || s.y !== was.y) s.settled = undefined;
       else if (resting && s.settled === undefined) {
@@ -749,13 +1114,16 @@ export class Scene {
       done: (id: string) => {
         this.release(`crane:${id}`);
         const s = this.sprites.get(id);
-        if (s?.dropLift !== undefined && s.path[0]) {
-          // Set down on top of a pile: it rests at the pile's spot, drawn at the height it was lowered to.
-          Object.assign(s, { x: s.path[0].x, y: s.path[0].y, lift: s.dropLift, dropLift: undefined });
-        }
-        if (s?.path[0]?.crane) s.path.shift();
+        if (!s) return;
+        const { storage } = this.yards;
+        const move = this.restack.get(id);
+        if (move?.yard === storage) return this.setDown(storage, id, s, move.to);
+        const p = s.path[0]?.crane ? s.path.shift() : undefined;
+        const index = p ? storage.piles.indexAt(p) : -1;
+        if (index >= 0) this.setDown(storage, id, s, index);
       },
       free: (to: Point, except: string) => {
+        if (!this.pileFree(to, except)) return false;
         // Into the tube: only once the tube is free to take it all the way to the warehouse.
         if (to.x === TUBE.mouths.factory.x && to.y === TUBE.mouths.factory.y) return this.reserveTrip(except, 'warehouse');
         // Setting a crate down on a belt: the crane claims that belt cell first, like a crate riding onto it would.
@@ -768,17 +1136,13 @@ export class Scene {
           this.claims.set(who, new Set([cell]));
           return true;
         }
-        const me = this.sprites.get(except);
-        const mine = me?.currentTo;
-        // A crate lowered onto a pile aims at the pile's top; what has to be clear is the pile's own spot.
-        const at = me?.dropLift !== undefined && me.path[0] ? me.path[0] : to;
+        // Onto a pile: it goes on top (see pileFree).
+        if (this.yards.storage.piles.indexAt(to) >= 0) return true;
         return ![...this.sprites.entries()].some(([oid, o]) => {
           if (oid === except || this.heldBy(oid) || away(o)) return false;
           // (Belt spots are claimed above.) A crate passing by on a belt is not in the way; only one sitting there is.
           if ((o.path.length || o.next) && !o.path[0]?.crane) return false;
-          // Crates already stacked in the same pile spot don't stop the crane adding another.
-          const pileMate = mine && !o.path.length && !o.next && o.at.zone === mine.zone && o.at.slot === mine.slot;
-          return !pileMate && Math.abs(o.x - at.x) < CRATE_W - 6 && Math.abs(o.y - at.y) < CRATE_H - 6;
+          return Math.abs(o.x - to.x) < CRATE_W - 6 && Math.abs(o.y - to.y) < CRATE_H - 6;
         });
       },
       ready: (id: string) => this.caughtReady(id),
@@ -786,6 +1150,7 @@ export class Scene {
     };
     for (const crane of Object.values(this.cranes)) crane.update(dt, crates);
     this.updateTube(dt);
+    this.liftOff();
     const gap = this.camTarget - this.camX;
     this.camX = Math.abs(gap) < 0.5 ? this.camTarget : this.camX + gap * Math.min(1, dt * 5);
   }
@@ -821,9 +1186,11 @@ export class Scene {
       this.claims.set(who, new Set([cell]));
       this.cranes.freight.request(id, FREIGHT.transfer, { from: TUBE.mouths.factory });
     } else {
-      this.stacks.place(id, this.warehouseSpot(id));
+      const { piles } = this.yards.warehouse;
+      const index = Math.min(this.warehouseSpot(id) ?? piles.lowest(), SPOTS.length - 1);
+      this.sprites.get(id)!.dropOn = { yard: 'warehouse', index };
       this.gantryJobs.set(id, 'store');
-      this.gantry.request(id, this.stacks.spotOf(id)!, { from: TUBE.mouths.warehouse });
+      this.gantry.request(id, piles.centres[index], { from: TUBE.mouths.warehouse });
     }
     return this.tube.reserve(id, to);
   }
@@ -836,7 +1203,8 @@ export class Scene {
     if (trip.to === 'warehouse') {
       this.gantry.cancel(id);
       this.gantryJobs.delete(id);
-      this.stacks.remove(id);
+      const s = this.sprites.get(id);
+      if (s) s.dropOn = undefined;
     } else {
       this.cranes.freight.cancel(id);
       this.release(`crane:${id}`);
@@ -875,7 +1243,9 @@ export class Scene {
       }
     }
     for (const [id, s] of this.sprites) {
-      if (s.phase !== 'yard' || !s.homeward || this.gantryJobs.has(id)) continue;
+      if (s.phase !== 'yard' || !s.homeward || this.restack.has(id) || this.heldBy(id)) continue;
+      // Off its pile only from the top: a buried crate is dug out first.
+      if (!this.liftable(this.yards.warehouse, id) || this.gantryJobs.has(id)) continue;
       this.gantryJobs.set(id, 'fetch');
       this.gantry.request(id, TUBE.mouths.warehouse);
     }
@@ -900,14 +1270,16 @@ export class Scene {
         if (!s) return;
         if (job === 'fetch') {
           // Let go over the mouth: it falls into the tube for home.
-          this.stacks.remove(id);
           s.phase = 'tube';
           tube.load(id);
           if (this.onWarehouse) this.followHome = id;
+          return;
         }
+        const { warehouse } = this.yards;
+        this.setDown(warehouse, id, s, this.restack.get(id)?.to ?? s.dropOn?.index ?? warehouse.piles.indexAt(s));
       },
       // Into the tube: only once the tube is free to take it all the way home.
-      free: (to, id) => to.x !== mouth.x || to.y !== mouth.y || this.reserveTrip(id, 'factory'),
+      free: (to, id) => this.pileFree(to, id) && (to.x !== mouth.x || to.y !== mouth.y || this.reserveTrip(id, 'factory')),
       ready: (id) => this.caughtReady(id),
       letGo: (id) => this.catcherWaiting(id),
     });
@@ -930,13 +1302,13 @@ export class Scene {
   }
 
   private drawOrder(): [string, Sprite][] {
-    // Warehouse stacks draw bottom crate first, so higher crates sit on top of lower ones.
     const key = ([id, s]: [string, Sprite]) => {
-      const w = s.phase === 'yard' && !this.heldBy(id) ? this.stacks.where(id) : undefined;
-      if (w) return stackSpot(w.index, 0).y + w.level * 0.01;
+      // Piled in a yard: bottom crate first, so higher crates draw over lower ones.
+      const pile = this.heldBy(id) ? undefined : this.pileOf(id);
+      if (pile) return pile.yard.piles.centres[pile.index].y + pile.level * 0.01;
       // Crates resting in a factory pile share its spot's depth, so the pile's own order (last placed in front) decides.
       const resting = s.phase === 'floor' && !s.path.length && !s.next && !this.heldBy(id);
-      return resting ? NET[s.at.zone].slots[s.at.slot].pos.y : s.y;
+      return resting && s.at.slot >= 0 ? slotAt(s.at).pos.y : s.y;
     };
     // Crates on a crane are in the air: they always draw above the crates they pass over.
     const lifted = ([id]: [string, Sprite]) => (this.heldBy(id) ? 1 : 0);
@@ -952,15 +1324,19 @@ export class Scene {
 
   /** Buried: another crate already rests on top of it (a crate merely on its way to the pile doesn't count yet). */
   private covered(s: Sprite): boolean {
+    const pile = this.pileOf(this.idOf(s));
+    if (pile) return pile.level < pile.yard.piles.stacks[pile.index].length - 1;
     return s.pileRank > 0 && this.restingPileMates(s).some((o) => o.pileRank < s.pileRank);
   }
 
-  /** How high in its pile a crate should sit, in levels (0 = on the floor). */
-  private pileLevel(s: Sprite): number {
+  /** How high in its pile a crate should sit, in levels (0 = on the floor): in a yard, its place in its pile. */
+  private pileLevel(id: string, s: Sprite): number {
+    const pile = this.pileOf(id);
+    if (pile) return pile.level;
     const moving = s.path.length > 0 || !!s.next;
     // Only crates parked in a factory pile spot stack up; archived crates (tube, warehouse) never do.
-    // Rank 0 is the crate placed last, on top: the pile rises from the first one placed (shown up to 4 high).
-    return moving || away(s) ? 0 : Math.max(0, Math.min(s.pileSize - 1, 3) - s.pileRank);
+    // Rank 0 is the crate placed last, on top: the pile rises from the first one placed, however high it gets.
+    return moving || away(s) ? 0 : Math.max(0, s.pileSize - 1 - s.pileRank);
   }
 
   private machineStates(): { pos: Point; crate?: CrateView }[] {
@@ -971,7 +1347,7 @@ export class Scene {
   }
 
   private pileOffset(s: Sprite): Point {
-    const k = s.lift ?? this.pileLevel(s);
+    const k = s.lift ?? this.pileLevel(this.idOf(s), s);
     return { x: s.x - k * 6, y: s.y - k * 6 };
   }
 

@@ -7,7 +7,11 @@ export type PlacementArea = 'intake' | 'working' | 'dock' | 'storage' | 'warehou
 
 export interface Placement {
   area: PlacementArea;
-  /** Spot in the area: assembler, queue position (0 = front of the dock/intake), storage spot, warehouse spot. */
+  /**
+   * Spot in the area: assembler, queue position (0 = front of the dock/intake), storage spot, warehouse spot. Past the
+   * area's spots, a place to wait on its belt (see ZoneNet.waits); -1 is no place yet: the crate rides round the loop
+   * (or, new and bound for intake, waits in the hopper) until one frees.
+   */
   slot: number;
   /** Place in the spot's pile, 0 = top (the crate put there last). */
   rank: number;

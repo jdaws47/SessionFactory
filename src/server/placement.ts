@@ -11,6 +11,18 @@ export const CAPACITY: Record<PlacementArea, number> = {
   warehouse: SPOTS.length,
 };
 
+/** Places to wait on each area's belt once its spots are taken (see ZoneNet.waits); yards pile up instead. */
+const WAITS: Record<PlacementArea, number> = {
+  intake: NET.intake.waits.length,
+  working: NET.working.waits.length,
+  dock: NET.dock.waits.length,
+  storage: 0,
+  warehouse: 0,
+};
+
+/** Crane yards pile crates up on their spots; on the belts a spot holds one crate (the rest wait, see WAITS). */
+const PILES = new Set<PlacementArea>(['storage', 'warehouse']);
+
 /**
  * Where crates go: the single source of truth for placement and order. The page only animates crates into these
  * placements; it never picks a spot or an order itself. Pure: (crates with their previous placements, now) → placements.
@@ -57,10 +69,40 @@ export function assignPlacements(crates: Crate[], now: number): Map<string, Plac
   const slotOf = new Map<string, number>();
   for (const [area, list] of byArea) {
     const cap = CAPACITY[area];
+    // Past the spots and the places to wait, a crate has no place yet (-1).
+    const room = cap + WAITS[area];
     if (QUEUES.has(area)) {
       [...list]
         .sort((a, b) => queueKey(area, a) - queueKey(area, b) || a.id.localeCompare(b.id))
-        .forEach((c, i) => slotOf.set(c.id, Math.min(i, cap - 1)));
+        .forEach((c, i) => slotOf.set(c.id, i < room ? i : -1));
+      continue;
+    }
+    if (!PILES.has(area)) {
+      // Sticky spots, one crate each. Crates without one take free spots, then places to wait: those already waiting
+      // first (front first), then those riding the loop, then newcomers, in the order they arrived.
+      const prev = (c: Crate) => (c.placement?.area === area ? c.placement.slot : undefined);
+      const taken = new Set<number>();
+      const rest: Crate[] = [];
+      for (const c of list) {
+        const p = prev(c);
+        if (p !== undefined && p >= 0 && p < cap && !taken.has(p)) {
+          taken.add(p);
+          slotOf.set(c.id, p);
+        } else rest.push(c);
+      }
+      const rank = (c: Crate) => {
+        const p = prev(c);
+        return p === undefined ? 2 : p < 0 ? 1 : 0;
+      };
+      rest.sort((a, b) => rank(a) - rank(b) || (prev(a) ?? 0) - (prev(b) ?? 0) || arrivedAt(area, a) - arrivedAt(area, b) || a.id.localeCompare(b.id));
+      let wait = cap;
+      for (const c of rest) {
+        const free = [...Array(cap).keys()].find((i) => !taken.has(i));
+        if (free !== undefined) {
+          taken.add(free);
+          slotOf.set(c.id, free);
+        } else slotOf.set(c.id, wait < room ? wait++ : -1);
+      }
       continue;
     }
     // Sticky: the crate at the bottom of each spot (or alone on it) keeps it. Crates piled on top of others take
@@ -96,7 +138,8 @@ export function assignPlacements(crates: Crate[], now: number): Map<string, Plac
     const slot = slotOf.get(c.id)!;
     const prev = c.placement;
     since.set(c.id, prev && prev.area === area && prev.slot === slot ? prev.since : now);
-    const key = `${area}/${slot}`;
+    // Riding the loop, a crate shares no spot with anyone.
+    const key = slot < 0 ? `${area}/ride/${c.id}` : `${area}/${slot}`;
     const pile = spots.get(key);
     if (pile) pile.push(c);
     else spots.set(key, [c]);
