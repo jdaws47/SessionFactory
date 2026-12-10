@@ -1119,12 +1119,13 @@ export class World3D {
       if (o instanceof THREE.Mesh && (o.material as THREE.Material).transparent) glass = (o.material as THREE.MeshStandardMaterial).clone();
     });
     if (glass) glass.opacity = 0.3;
-    // The kit's glass is nearly invisible from up here: a little more of it shows, and it throws no shadow.
+    // The kit's glass is nearly invisible from up here: a little more of it shows. It casts a whole shadow (shadow maps
+    // have no half shadows).
     const glaze = (piece: THREE.Object3D) =>
       piece.traverse((o) => {
         if (!(o instanceof THREE.Mesh) || !(o.material as THREE.Material).transparent) return;
         o.material = glass ?? o.material;
-        o.castShadow = false;
+        o.castShadow = true;
       });
     for (const end of ['factory', 'warehouse'] as const) {
       // The kit's bend turned up on its end: its mouth (BEND.mouth along from its origin) points at the sky, and its
