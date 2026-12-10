@@ -88,7 +88,9 @@ function drawLabels(ctx: CanvasRenderingContext2D, world: World3D, view: SceneVi
     plate(ctx, p.x - ctx.measureText(m.crate.lastTool).width / 2 - 7, p.y - 18, m.crate.lastTool, { fill: '#e8e6f5', ink: '#1c1b26' });
   }
 
-  for (const c of view.crates) {
+  // The crate pointed at or selected goes last: its whole tag sits on top of its neighbours' (and takes clicks).
+  const last = (c: ViewCrate) => (c.id === opts.hover || c.id === opts.selected ? 1 : 0);
+  for (const c of [...view.crates].sort((a, b) => last(a) - last(b))) {
     if (c.falling || c.phase === 'tube' || c.phase === 'toFreight') continue;
     // Buried in a pile, a crate shows its tag only when pointed at, selected, or found by the search.
     if (c.covered && !c.found && c.id !== opts.hover && c.id !== opts.selected) continue;
@@ -122,30 +124,40 @@ function floorLabels(world: World3D, view: SceneView): void {
   world.floorLabel('warehouse', STACKS.platform, [{ text: 'WAREHOUSE', ...TITLE }], 'wall');
 }
 
-/** A crate's tag: its colour and label to its right, with its badges (pile count, wait, ready to ship). */
-/** Draws a crate's tag and returns where its plates are, for clicking. */
+/** How wide `plate` draws a plate. */
+function plateWidth(ctx: CanvasRenderingContext2D, text: string, swatch: boolean): number {
+  ctx.font = TAG_FONT;
+  return Math.ceil(ctx.measureText(text).width) + (swatch ? 18 : 7) + 7;
+}
+
+/**
+ * Draws a crate's tag (its colour and label, with its badges: pile count, ready to ship) and returns where it is, for
+ * clicking. On the move or in a pile the tag sits to the crate's right. Parked at the dock, the crate's wait shows
+ * above it and its tag is centred below it (the isometric view sets neighbouring spots apart on screen).
+ */
 function tag(ctx: CanvasRenderingContext2D, world: World3D, view: SceneView, c: ViewCrate, hover: boolean, selected: boolean): { x: number; y: number; w: number; h: number } {
   const top = World3D.crateBase(c) + LEVEL;
-  // Dock spots are closer together than a tag is long: every other parked crate's tag goes below it instead.
-  const resting = !c.moving && !c.held && c.phase === 'floor';
-  const spot = resting ? NET.dock.slots.findIndex((s) => Math.abs(s.pos.x - c.x) < 2 && Math.abs(s.pos.y - c.y) < 2) : -1;
-  const below = spot % 2 === 1;
-  const p = world.toScreen({ x: c.x, y: c.y }, below ? World3D.crateBase(c) : top);
-  if (below) p.y += 22;
-  const right = world.toScreen({ x: c.x + 18, y: c.y }, top);
-  const brief = c.moving && !hover && !selected;
-  const text = short(c.crate.label, brief ? 12 : 22);
   const fill = selected ? C.amber : hover ? '#f5f3ff' : undefined;
   const ink = selected || hover ? '#1c1917' : undefined;
-  const left = right.x + 2;
-  let x = left;
-  x += plate(ctx, x, p.y - 8, text, { swatch: crateColor(c.crate.id), fill, ink }) + 3;
-  if (c.under > 0) x += plate(ctx, x, p.y - 8, `+${c.under}`, { fill: '#e5e7eb', ink: '#111' }) + 3;
-  if (c.crate.readyToShip) x += plate(ctx, x, p.y - 8, 'SHIP?', { fill: C.ship, ink: '#052e22' }) + 3;
-  if (!c.moving && !c.held && c.crate.zone === 'dock' && c.phase === 'floor') {
-    ctx.font = TAG_FONT;
-    const wait = minutes(view.now - c.crate.zoneSince);
-    plate(ctx, p.x - ctx.measureText(wait).width / 2 - 7, below ? p.y + 10 : p.y - 30, wait, { fill: 'rgba(26,24,38,0.7)', ink: C.dim });
+  const badges = [...(c.under > 0 ? [{ text: `+${c.under}`, fill: '#e5e7eb', ink: '#111' }] : []), ...(c.crate.readyToShip ? [{ text: 'SHIP?', fill: C.ship, ink: '#052e22' }] : [])];
+  const draw = (x0: number, y: number, text: string) => {
+    let x = x0 + plate(ctx, x0, y, text, { swatch: crateColor(c.crate.id), fill, ink }) + 3;
+    for (const b of badges) x += plate(ctx, x, y, b.text, b) + 3;
+    return { x: x0, y, w: x - 3 - x0, h: 16 };
+  };
+  const parked = !c.moving && !c.held && c.phase === 'floor' && c.crate.zone === 'dock';
+  const slots = NET.dock.slots;
+  const spot = parked ? slots.findIndex((s) => Math.abs(s.pos.x - c.x) < 2 && Math.abs(s.pos.y - c.y) < 2) : -1;
+  if (spot < 0) {
+    const p = world.toScreen({ x: c.x, y: c.y }, top);
+    const right = world.toScreen({ x: c.x + 18, y: c.y }, top);
+    return draw(right.x + 2, p.y - 8, short(c.crate.label, c.moving && !hover && !selected ? 12 : 22));
   }
-  return { x: left, y: p.y - 8, w: x - left, h: 16 };
+  const head = world.toScreen({ x: c.x, y: c.y }, top);
+  const wait = minutes(view.now - c.crate.zoneSince);
+  plate(ctx, head.x - plateWidth(ctx, wait, false) / 2, head.y - 24, wait, { fill: 'rgba(26,24,38,0.7)', ink: C.dim });
+  const foot = world.toScreen({ x: c.x, y: c.y }, World3D.crateBase(c));
+  const text = short(c.crate.label, 22);
+  const w = plateWidth(ctx, text, true) + badges.reduce((sum, b) => sum + plateWidth(ctx, b.text, false) + 3, 0);
+  return draw(foot.x - w / 2, foot.y + 10, text);
 }
