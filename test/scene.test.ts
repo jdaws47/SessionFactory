@@ -766,4 +766,23 @@ describe.each([
     const order = [...after].filter(([, p]) => p.area === yard && p.slot === from).sort((a, b) => b[1].rank - a[1].rank).map(([id]) => id);
     expect(piles.stacks[from]).toEqual(order);
   }, 120_000);
+
+  it('alone in its pile, is lifted straight off: nothing is set down on it while it waits to leave', () => {
+    const scene = new Scene();
+    // One crate a pile, and one pile of two.
+    const all = crates().slice(0, (crates().length + 1) / 2);
+    serve(scene, all, 1000);
+    step(scene, 30);
+    const { piles } = scene.inspect().yards[yard];
+    const from = piles.stacks.findIndex((st) => st.length === 1);
+    const alone = piles.stacks[from][0];
+    serve(scene, all.map((c) => (c.id === alone ? leave(c) : c)), 3000);
+    const landed = new Set<string>();
+    for (let t = 0; t < 150 && piles.where(alone); t += 1 / 60) {
+      scene.update(1 / 60);
+      for (const id of piles.stacks[from]) if (id !== alone && piles.where(alone)) landed.add(id);
+    }
+    expect([...landed]).toEqual([]);
+    expect(piles.where(alone)).toBeUndefined();
+  }, 120_000);
 });

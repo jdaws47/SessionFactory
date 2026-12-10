@@ -611,8 +611,8 @@ export function travel(from: SlotRef, to: SlotRef, roundLoop = false): Waypoint[
 export function onwardFrom(zoneName: Area, s: number, to: SlotRef): Waypoint[] {
   const z = NET[zoneName];
   const b = to.zone === zoneName && to.slot >= 0 ? slotAt(to) : undefined;
-  if (b?.kind === 'stub' && b.divergeS >= s) return [...on(z.track, z.track.between(s, b.divergeS)), ...on(b.in, b.in.pts), b.pos];
-  if (b?.kind === 'track' && b.s >= s && !z.exit) return [...on(z.track, z.track.between(s, b.s)), b.pos];
+  if (b?.kind === 'stub' && b.divergeS > s) return [...on(z.track, z.track.between(s, b.divergeS)), ...on(b.in, b.in.pts), b.pos];
+  if (b?.kind === 'track' && b.s > s && !z.exit) return [...on(z.track, z.track.between(s, b.s)), b.pos];
   return [...on(z.track, z.track.between(s, z.track.total)), ...loopTo(z.exitLoopS, to)];
 }
 

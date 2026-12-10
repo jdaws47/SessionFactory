@@ -278,7 +278,9 @@ export class Scene {
     const carried = yard.crane.holding ? this.sprites.get(yard.crane.holding)?.dropOn : undefined;
     if (carried?.yard === yard.name && carried.index === w.index) return false;
     const keepClear = new Set([w.index, yard.home(id)]);
-    const others = yard.piles.stacks.map((st, i) => ({ i, h: st.length })).filter((o) => !keepClear.has(o.i));
+    // Never aside onto a crate waiting to leave (see pileFree).
+    const leaving = (i: number) => yard.piles.stacks[i].some((o) => yard.home(o) === undefined);
+    const others = yard.piles.stacks.map((st, i) => ({ i, h: st.length })).filter((o) => !keepClear.has(o.i) && !leaving(o.i));
     if (!others.length) return false;
     const lowest = Math.min(...others.map((o) => o.h));
     const here = yard.piles.centres[w.index];
@@ -366,6 +368,13 @@ export class Scene {
     const yard = this.yardOf(id);
     if (yard && !yard.piles.onTop(id)) return false;
     if (this.heldBy(id)) return true;
+    // A crate is never picked up to move it between piles onto one waiting to leave the yard: that one would only have
+    // to be dug out from under it. (Once in the claw it lands, or the crane would hold it against the one it waits for.
+    // Crates arriving from outside go where the server puts them: waiting for one there to leave could stand off
+    // against it on the belt or in the tube.)
+    const move = this.restack.get(id);
+    const index = move ? move.yard.piles.indexAt(to) : -1;
+    if (move && index >= 0 && move.yard.piles.stacks[index].some((o) => o !== id && move.yard.home(o) === undefined)) return false;
     return ![...this.digs.values()].some((d) => {
       if (d.aside.includes(id)) return false;
       const index = d.yard.piles.indexAt(to);
