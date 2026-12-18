@@ -159,12 +159,11 @@ describe('persistence and lifecycle', () => {
 });
 
 describe('ready-to-ship hint', () => {
-  it('appears after three days in storage, without archiving', () => {
+  it('never comes from time in storage alone: parked crates stay unmarked', () => {
     reg.ingest(ev({ kind: 'end', sessionId: 'a' }));
     const crate = reg.all()[0];
     const at = crate.endedAt!;
-    expect(reg.view(at + 2 * DAY)[0].readyToShip).toBeUndefined();
-    expect(reg.view(at + 3 * DAY + 1)[0].readyToShip).toMatch(/storage/);
+    expect(reg.view(at + 365 * DAY)[0].readyToShip).toBeUndefined();
     expect(reg.get(crate.id)?.archived).toBe(false);
   });
 
