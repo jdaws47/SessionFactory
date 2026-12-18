@@ -8,7 +8,6 @@ import { DEFAULT_JIRA_PROJECTS, isWithin, refreshLabel, repoOf } from './labels'
 import { applyEvent, applyFlag, isSyntheticPrompt, newCrate } from './machine';
 import { assignPlacements } from './placement';
 
-export const READY_TO_SHIP_AFTER_MS = 3 * 24 * 3600 * 1000;
 /** A /clear ends one session id and starts the next in the same process within moments. */
 const PID_RELINK_WINDOW_MS = 60_000;
 
@@ -285,11 +284,8 @@ export class Registry {
   view(now: number, liveSlots: Set<string> = new Set()): CrateView[] {
     this.placeAll(now);
     return this.all().map((c) => {
-      let readyToShip: string | undefined;
-      if (!c.archived) {
-        if (c.jiraKey && c.jira?.resolved) readyToShip = `ticket ${c.jira.status ?? 'resolved'}`;
-        else if (c.zone === 'storage' && c.endedAt && now - c.endedAt > READY_TO_SHIP_AFTER_MS) readyToShip = 'in storage 3+ days';
-      }
+      // Only a linked ticket being resolved hints at shipping: crates are parked in storage on purpose, for as long as you like.
+      const readyToShip = !c.archived && c.jiraKey && c.jira?.resolved ? `ticket ${c.jira.status ?? 'resolved'}` : undefined;
       return { ...c, readyToShip, hasTerminal: !!c.slot && liveSlots.has(c.slot) };
     });
   }
