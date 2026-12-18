@@ -8,7 +8,7 @@ A factory floor for your Claude Code sessions. Each session started in `clean-ro
 | Assembly hall | Claude is working (the machine shows the current tool) |
 | Jammed assembler **!** | Permission prompt or a question for you: the crate stays in its machine, the gears strain and stop, and a hazard frame and alert badge appear |
 | Loading dock | Turn finished; waiting for your next prompt (oldest at the front) |
-| Storage | Session ended; stays until you archive it (gets a "SHIP?" tag after 3 days) |
+| Storage | Session ended; stays until you archive it, however long (only a linked ticket going to Done tags it "SHIP?") |
 | Freight → Warehouse | Archived. A crane loads the crate onto the freight train, which carries it to the warehouse page (to the right of the factory), where a gantry stacks it |
 
 Only **Archive** removes a crate from the floor.
