@@ -1,3 +1,4 @@
+import { ClipboardAddon } from '@xterm/addon-clipboard';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 import type { TermFrame } from '../src/shared/types';
@@ -31,6 +32,14 @@ export class AttachedTerminal {
       },
     });
     this.xterm.loadAddon(this.fit);
+    // tmux has the mouse: a drag selects in tmux, which copies by sending the text back as OSC 52 (as does anything
+    // else in the pane that copies, Claude included). This puts it on the clipboard.
+    this.xterm.loadAddon(new ClipboardAddon());
+    // Shift+drag selects in the browser instead, past tmux: that copies as soon as it is made.
+    this.xterm.onSelectionChange(() => {
+      const text = this.xterm.getSelection();
+      if (text) void navigator.clipboard.writeText(text).catch(() => undefined);
+    });
     // The fit addon sizes to its parent's box but ignores the parent's padding, so give it an unpadded host
     // inside the padded container; otherwise the last row is clipped.
     const host = document.createElement('div');
